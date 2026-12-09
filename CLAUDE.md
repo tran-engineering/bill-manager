@@ -89,7 +89,7 @@ if let Some(pos) = self.bills.iter().position(|b| b.id == bill.id) {
 1. **Template rendering** (`src/pdf.rs`):
    - Uses Typst templates (expected in `templates/` directory)
    - `text_placeholder` crate for variable substitution
-   - QR code generation using `qrcode` crate
+   - QR bill rendered by the `payqr-swiss` Typst package
    - Custom `TypstWorld` implementation for package management
 
 2. **PDF compilation**:

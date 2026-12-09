@@ -123,7 +123,7 @@ diesel migration run
 - **[egui](https://github.com/emilk/egui)**: Immediate mode GUI framework
 - **[Diesel](https://diesel.rs/)**: ORM and query builder for SQLite
 - **[Typst](https://typst.app/)**: Modern document formatting for PDF generation
-- **[qrcode](https://crates.io/crates/qrcode)**: QR code generation
+- **[payqr-swiss](https://typst.app/universe/package/payqr-swiss)**: Swiss QR bill rendering (Typst package)
 - **[iso_11649](https://crates.io/crates/iso_11649)**: SCOR reference number generation
 - **[iban](https://crates.io/crates/iban)**: IBAN validation
 
