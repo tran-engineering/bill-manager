@@ -4,8 +4,10 @@ use chrono::Datelike;
 use crate::app::{Bill, BillItem, BillManagerApp, BillStatus, Client, ItemTemplate, Tab, validate_iban};
 
 impl eframe::App for BillManagerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
+
+        egui::Panel::top("top_panel").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Bill Manager");
                 ui.separator();
@@ -16,7 +18,7 @@ impl eframe::App for BillManagerApp {
             });
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             match self.selected_tab {
                 Tab::Clients => show_clients_tab(self, ui),
                 Tab::Bills => show_bills_tab(self, ui),
