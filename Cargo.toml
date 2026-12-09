@@ -9,20 +9,20 @@ authors = ["Khôi Tran <kt@compile.ch>"]
 [dependencies]
 eframe = "0.38.0"
 egui = "0.38.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-chrono = { version = "0.4", features = ["serde"] }
-diesel = { version = "2.2", features = ["sqlite", "r2d2", "chrono", "returning_clauses_for_sqlite_3_35"] }
-diesel_migrations = "2.2"
-typst = "0.14.0"
-typst-pdf = "0.14.0"
-typst-assets = "0.14.0"
-comemo = "0.5.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+chrono = { version = "0.4.45", features = ["serde"] }
+diesel = { version = "2.4.1", features = ["sqlite", "r2d2", "chrono", "returning_clauses_for_sqlite_3_35"] }
+diesel_migrations = "2.4.0"
+typst = "0.15.1"
+typst-pdf = "0.15.1"
+typst-assets = "0.15.1"
+comemo = "0.5.1"
 text_placeholder = "0.5.1"
-dirs = "6.0.0"
-rfd = "0.15.4"
+dirs = "7.0.0"
+rfd = "0.18.0"
 iso_11649 = "0.1.2"
 iban = "0.2.0"
-typst-kit = "0.14.0"
-tar = "0.4.44"
-time = "0.3.44"
+typst-kit = { version = "0.15.1", features = ["scan-fonts", "embedded-fonts"] }
+tar = "0.4.46"
+time = "0.3.55"

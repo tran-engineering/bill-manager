@@ -8,12 +8,12 @@ use crate::types::Address;
 
 use text_placeholder::Template;
 use typst::diag::{FileError, FileResult, PackageError, PackageResult};
-use typst::foundations::{Bytes, Datetime};
-use typst::syntax::{FileId, Source, VirtualPath, package::PackageSpec};
+use typst::foundations::{Bytes, Datetime, Duration};
+use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot, package::PackageSpec};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
-use typst_kit::fonts::{FontSearcher, FontSlot};
+use typst_kit::fonts::{self, FontStore};
 use typst_pdf::PdfOptions;
 
 static LIBRARY: LazyLock<LazyHash<Library>> =
@@ -24,13 +24,16 @@ struct TypstWorld {
     main_id: FileId,
     package_cache: PathBuf,
     template_dir: PathBuf,
-    book: LazyHash<FontBook>,
-    fonts: Vec<FontSlot>,
+    fonts: FontStore,
 }
 
 impl TypstWorld {
     fn new(source_text: String) -> Self {
-        let main_id = FileId::new(None, VirtualPath::new("main.typ"));
+        let main_id = RootedPath::new(
+            VirtualRoot::Project,
+            VirtualPath::new("main.typ").expect("valid virtual path"),
+        )
+        .intern();
         let source = Source::new(main_id, source_text);
 
         // Use system cache directory for packages
@@ -42,16 +45,16 @@ impl TypstWorld {
         // Template directory for local files
         let template_dir = PathBuf::from("templates");
 
-        let fonts = FontSearcher::new().include_system_fonts(true).search();
-        let book = LazyHash::new(fonts.book);
+        let mut fonts = FontStore::new();
+        fonts.extend(fonts::system());
+        fonts.extend(fonts::embedded());
 
         Self {
             source,
             main_id,
             package_cache,
             template_dir,
-            fonts: fonts.fonts,
-            book,
+            fonts,
         }
     }
 
@@ -116,7 +119,7 @@ impl World for TypstWorld {
     }
 
     fn book(&self) -> &LazyHash<FontBook> {
-        &self.book
+        self.fonts.book()
     }
 
     fn main(&self) -> FileId {
@@ -126,38 +129,38 @@ impl World for TypstWorld {
     fn source(&self, id: FileId) -> FileResult<Source> {
         if id == self.main_id {
             Ok(self.source.clone())
-        } else if let Some(package_spec) = id.package() {
+        } else if let VirtualRoot::Package(package_spec) = id.root() {
             // Handle package files
             let package_dir = self
                 .resolve_package(package_spec)
                 .map_err(|e| FileError::Package(e))?;
 
-            let file_path = package_dir.join(id.vpath().as_rootless_path());
+            let file_path = package_dir.join(id.vpath().get_without_slash());
 
             let text =
                 fs::read_to_string(&file_path).map_err(|_| FileError::NotFound(file_path))?;
 
             Ok(Source::new(id, text))
         } else {
-            Err(FileError::NotFound(id.vpath().as_rootless_path().into()))
+            Err(FileError::NotFound(id.vpath().get_without_slash().into()))
         }
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
-        if let Some(package_spec) = id.package() {
+        if let VirtualRoot::Package(package_spec) = id.root() {
             // Handle package files
             let package_dir = self
                 .resolve_package(package_spec)
                 .map_err(|e| FileError::Package(e))?;
 
-            let file_path = package_dir.join(id.vpath().as_rootless_path());
+            let file_path = package_dir.join(id.vpath().get_without_slash());
 
             let data = fs::read(&file_path).map_err(|_| FileError::NotFound(file_path))?;
 
             Ok(Bytes::new(data))
         } else {
             // Handle local files relative to template directory
-            let file_path = self.template_dir.join(id.vpath().as_rootless_path());
+            let file_path = self.template_dir.join(id.vpath().get_without_slash());
 
             let data = fs::read(&file_path).map_err(|_| FileError::NotFound(file_path))?;
 
@@ -166,10 +169,10 @@ impl World for TypstWorld {
     }
 
     fn font(&self, index: usize) -> Option<Font> {
-        self.fonts[index].get()
+        self.fonts.font(index)
     }
 
-    fn today(&self, _offset: Option<i64>) -> Option<Datetime> {
+    fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {
         Datetime::from_ymd(2024, 1, 1)
     }
 }
