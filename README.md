@@ -1,4 +1,4 @@
-# Swiss QR Bill Manager
+# Bill Manager
 
 A desktop application for managing invoices with Swiss QR bill generation, built with Rust, egui, and Diesel ORM.
 
@@ -6,137 +6,107 @@ A desktop application for managing invoices with Swiss QR bill generation, built
 
 - **Invoice Management**: Create, edit, and track invoices with draft, sent, paid, and overdue statuses
 - **Client Database**: Store and manage customer information with billing addresses
-- **Swiss QR Bill Generation**: Automatically generate ISO 20022 compliant QR bills
-- **PDF Export**: Professional invoice PDFs using Typst templates
-- **Item Templates**: Reusable line item templates for common services/products
+- **Swiss QR Bills**: Invoice PDFs include a Swiss QR bill payment part
+- **PDF Export**: Invoice PDFs rendered from a customizable Typst template
+- **Item Templates**: Reusable line items with unit and unit price
 - **IBAN Validation**: Built-in validation for Swiss and international IBANs
 - **SCOR References**: ISO 11649 compliant creditor reference generation
 
 ## Requirements
 
-- Rust 2024 edition or later
-- SQLite (bundled via diesel)
+- Rust 1.85 or later (the crate uses the 2024 edition)
+- The [`payqr-swiss`](https://typst.app/universe/package/payqr-swiss) Typst package in your local package cache (see [Typst Packages](#typst-packages))
+
+SQLite is bundled; no separate installation is needed.
 
 ## Installation
 
-Clone the repository and build:
-
 ```bash
-git clone <repository-url>
-cd swiss-qr-bill
+git clone https://github.com/tran-engineering/bill-manager.git
+cd bill-manager
 cargo build --release
 ```
 
-The compiled binary will be located at `target/release/bill-manager`.
+The compiled binary is located at `target/release/bill-manager`.
+
+### Typst Packages
+
+Packages are not downloaded automatically. If `payqr-swiss` is missing, generating a PDF fails with an error showing the download URL and target directory. Either install it with the Typst CLI (`typst compile` on any document that imports it), or download it manually:
+
+```bash
+mkdir -p ~/.cache/typst/packages/preview/payqr-swiss/0.6.0
+curl -L https://packages.typst.org/preview/payqr-swiss-0.6.0.tar.gz \
+  | tar -xz -C ~/.cache/typst/packages/preview/payqr-swiss/0.6.0
+```
+
+Check `templates/qr_bill.tpl` for the version currently in use.
 
 ## Usage
 
-### Running the Application
+Run the application from the repository root:
 
 ```bash
-cargo run
-```
-
-Or run the compiled binary directly:
-
-```bash
+cargo run --release
+# or
 ./target/release/bill-manager
 ```
 
+The application looks up `bills.db` and `templates/` relative to the **current working directory**, so always start it from the directory that contains `templates/` (see [Data Storage](#data-storage)).
+
 ### First Time Setup
 
-1. Launch the application
-2. Navigate to Settings
-3. Configure your creditor information (name, address, IBAN)
-4. Set default values for new invoices
+1. Open the **Settings** tab
+2. Enter your creditor address (name, street, building number, postal code, city, country)
+3. Enter your default IBAN
+4. Optionally replace `templates/logo.svg` with your own logo
 
 ### Creating an Invoice
 
-1. Go to the Bills tab
-2. Click "New Bill"
-3. Select a client (or create a new one)
-4. Add line items manually or use templates
-5. Generate the PDF with Swiss QR bill
-6. Export or mark as sent
+1. Add your customers in the **Clients** tab and common services/products in the **Item Templates** tab
+2. In the **Bills** tab, click **➕ Create Bill**
+3. Select a client, set the due date, and add line items from your templates
+4. Generate a SCOR reference with **🔄 Generate** (optional)
+5. Click **📄 Generate PDF**, then **💾 Save PDF** to export it
+6. Update the status (Draft → Sent → Paid/Overdue) as the invoice progresses
+
+## Data Storage
+
+| What | Location |
+|------|----------|
+| Database | `bills.db` in the current working directory |
+| Templates | `templates/` in the current working directory (`qr_bill.tpl`, `logo.svg`) |
+| Typst packages | `<cache dir>/typst/packages/`, e.g. `~/.cache/typst/packages/` on Linux, `~/Library/Caches/typst/packages/` on macOS, `%LOCALAPPDATA%\typst\packages\` on Windows |
+
+The database is a single SQLite file holding all clients, bills, item templates, settings, and generated PDFs. It is created automatically on first launch, and database migrations are embedded in the binary and applied on startup.
+
+Because the path is relative, starting the application from a different directory creates a new, empty `bills.db` there. To back up your data, copy `bills.db` while the application is closed.
 
 ## Development
 
-### Project Structure
-
-```
-src/
-├── main.rs       # Application entry point
-├── app.rs        # Application state and business logic
-├── db.rs         # Database layer (Diesel ORM)
-├── models.rs     # Database models
-├── ui.rs         # egui UI implementation
-├── pdf.rs        # PDF and QR bill generation
-├── types.rs      # Core data types
-└── schema.rs     # Auto-generated Diesel schema
+```bash
+cargo build     # development build
+cargo test      # run tests
+cargo check     # check for errors without building
 ```
 
-### Architecture
-
-The application follows a three-layer architecture:
-
-1. **Database Layer** (`db.rs`): Diesel ORM with SQLite for persistence
-2. **Application State** (`app.rs`): In-memory caching with database synchronization
-3. **UI Layer** (`ui.rs`): Immediate mode GUI using egui
-
-See [CLAUDE.md](CLAUDE.md) for detailed architecture documentation.
-
-### Building
+To create a new database migration, install the Diesel CLI:
 
 ```bash
-# Development build
-cargo build
-
-# Release build (optimized)
-cargo build --release
-
-# Run tests
-cargo test
-
-# Check for errors without building
-cargo check
-```
-
-### Database
-
-The application uses SQLite with Diesel ORM. The database file (`bills.db`) is created automatically on first run. Migrations are embedded and run automatically.
-
-To work with migrations:
-
-```bash
-# Install diesel CLI
 cargo install diesel_cli --no-default-features --features sqlite
-
-# Create a new migration
 diesel migration generate migration_name
-
-# Run migrations manually (usually automatic)
-diesel migration run
 ```
+
+New migrations are embedded on the next build and run automatically. See [CLAUDE.md](CLAUDE.md) for architecture notes.
 
 ## Technologies
 
 - **[egui](https://github.com/emilk/egui)**: Immediate mode GUI framework
 - **[Diesel](https://diesel.rs/)**: ORM and query builder for SQLite
-- **[Typst](https://typst.app/)**: Modern document formatting for PDF generation
+- **[Typst](https://typst.app/)**: Document formatting for PDF generation
 - **[payqr-swiss](https://typst.app/universe/package/payqr-swiss)**: Swiss QR bill rendering (Typst package)
 - **[iso_11649](https://crates.io/crates/iso_11649)**: SCOR reference number generation
 - **[iban](https://crates.io/crates/iban)**: IBAN validation
 
-## Data Storage
-
-- **Database**: `bills.db` in the application directory
-- **Typst Packages**: `~/.cache/typst/packages/` (platform-specific)
-- **Templates**: Expected in `templates/` directory
-
 ## License
 
-[Add your license here]
-
-## Contributing
-
-[Add contribution guidelines here]
+Licensed under the [MIT License](LICENSE).
