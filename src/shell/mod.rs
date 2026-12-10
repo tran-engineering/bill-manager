@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-use crate::app::BillManagerApp;
 use crate::store::{Database, DbOpenError};
 use crate::pdf::TypstWorld;
+use crate::workspace::view::WorkspaceView;
+use crate::workspace::Workspace;
 
 mod config;
 
@@ -16,9 +17,9 @@ use config::AppConfig;
 
 const APP_NAME: &str = "Bill Manager";
 
-/// A database that is currently open, together with the app built on it.
+/// A database that is currently open, together with the view drawing it.
 struct Session {
-    app: BillManagerApp,
+    view: WorkspaceView,
     path: PathBuf,
 }
 
@@ -77,11 +78,20 @@ impl AppShell {
         shell
     }
 
-    /// Replaces the current session with one for `db` and remembers its path.
+    /// Loads `db` and, only if that succeeds, replaces the current session with
+    /// it and remembers its path. On failure the current session stays open and
+    /// the error is shown.
     fn activate(&mut self, db: Database, path: PathBuf) {
+        let workspace = match Workspace::load(db, Arc::clone(&self.typst)) {
+            Ok(workspace) => workspace,
+            Err(e) => {
+                self.error = Some(format!("{}: {e}", path.display()));
+                return;
+            }
+        };
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         self.session = Some(Session {
-            app: BillManagerApp::load(db, Arc::clone(&self.typst)),
+            view: WorkspaceView::new(workspace),
             path: path.clone(),
         });
         self.error = None;
@@ -196,7 +206,7 @@ impl eframe::App for AppShell {
         });
 
         match &mut self.session {
-            Some(session) => session.app.show(ui),
+            Some(session) => session.view.show(ui),
             None => {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.vertical_centered(|ui| {

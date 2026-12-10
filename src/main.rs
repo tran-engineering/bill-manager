@@ -1,10 +1,9 @@
-mod app;
 mod domain;
 mod invoice;
 mod pdf;
 mod shell;
 mod store;
-mod ui;
+mod workspace;
 
 use shell::AppShell;
 

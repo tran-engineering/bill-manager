@@ -19,65 +19,71 @@ impl Database {
             BillStatus::Overdue => "Overdue",
         };
 
-        let bill_id: i32 = if bill.id == 0 {
-            // Insert new bill
-            let new_bill = NewBill {
-                client_id: bill.client_id as i32,
-                date: bill.date.to_rfc3339(),
-                due_date: bill.due_date.to_rfc3339(),
-                reference: bill.reference.clone(),
-                iban: bill.iban.clone(),
-                notes: bill.notes.clone(),
-                status: status_str.to_string(),
-                pdf_data: bill.pdf_data.clone(),
-                pdf_created_at: bill.pdf_created_at.as_ref().map(|dt| dt.to_rfc3339()),
+        // One transaction: a failure must not leave the bill row changed
+        // while its items are not.
+        let bill_id = conn.transaction::<i32, diesel::result::Error, _>(|conn| {
+            let bill_id: i32 = if bill.id == 0 {
+                // Insert new bill
+                let new_bill = NewBill {
+                    client_id: bill.client_id as i32,
+                    date: bill.date.to_rfc3339(),
+                    due_date: bill.due_date.to_rfc3339(),
+                    reference: bill.reference.clone(),
+                    iban: bill.iban.clone(),
+                    notes: bill.notes.clone(),
+                    status: status_str.to_string(),
+                    pdf_data: bill.pdf_data.clone(),
+                    pdf_created_at: bill.pdf_created_at.as_ref().map(|dt| dt.to_rfc3339()),
+                };
+
+                diesel::insert_into(bills::table)
+                    .values(&new_bill)
+                    .returning(bills::id)
+                    .get_result::<i32>(conn)?
+            } else {
+                // Update existing bill
+                let bill_db = BillDb {
+                    id: bill.id as i32,
+                    client_id: bill.client_id as i32,
+                    date: bill.date.to_rfc3339(),
+                    due_date: bill.due_date.to_rfc3339(),
+                    reference: bill.reference.clone(),
+                    iban: bill.iban.clone(),
+                    notes: bill.notes.clone(),
+                    status: status_str.to_string(),
+                    pdf_data: bill.pdf_data.clone(),
+                    pdf_created_at: bill.pdf_created_at.as_ref().map(|dt| dt.to_rfc3339()),
+                };
+
+                diesel::update(bills::table.filter(bills::id.eq(bill.id as i32)))
+                    .set(&bill_db)
+                    .execute(conn)?;
+
+                bill.id as i32
             };
 
-            diesel::insert_into(bills::table)
-                .values(&new_bill)
-                .returning(bills::id)
-                .get_result::<i32>(&mut conn)?
-        } else {
-            // Update existing bill
-            let bill_db = BillDb {
-                id: bill.id as i32,
-                client_id: bill.client_id as i32,
-                date: bill.date.to_rfc3339(),
-                due_date: bill.due_date.to_rfc3339(),
-                reference: bill.reference.clone(),
-                iban: bill.iban.clone(),
-                notes: bill.notes.clone(),
-                status: status_str.to_string(),
-                pdf_data: bill.pdf_data.clone(),
-                pdf_created_at: bill.pdf_created_at.as_ref().map(|dt| dt.to_rfc3339()),
-            };
+            // Delete existing items and re-insert
+            diesel::delete(bill_items::table.filter(bill_items::bill_id.eq(bill_id)))
+                .execute(conn)?;
 
-            diesel::update(bills::table.filter(bills::id.eq(bill.id as i32)))
-                .set(&bill_db)
-                .execute(&mut conn)?;
+            let new_items: Vec<NewBillItem> = bill.items.iter()
+                .filter(|item| item.item_template_id != 0)
+                .map(|item| NewBillItem {
+                    bill_id,
+                    item_template_id: item.item_template_id as i32,
+                    quantity: item.quantity,
+                    note: item.note.clone(),
+                })
+                .collect();
 
-            bill.id as i32
-        };
+            if !new_items.is_empty() {
+                diesel::insert_into(bill_items::table)
+                    .values(&new_items)
+                    .execute(conn)?;
+            }
 
-        // Delete existing items and re-insert
-        diesel::delete(bill_items::table.filter(bill_items::bill_id.eq(bill_id)))
-            .execute(&mut conn)?;
-
-        let new_items: Vec<NewBillItem> = bill.items.iter()
-            .filter(|item| item.item_template_id != 0)
-            .map(|item| NewBillItem {
-                bill_id,
-                item_template_id: item.item_template_id as i32,
-                quantity: item.quantity,
-                note: item.note.clone(),
-            })
-            .collect();
-
-        if !new_items.is_empty() {
-            diesel::insert_into(bill_items::table)
-                .values(&new_items)
-                .execute(&mut conn)?;
-        }
+            Ok(bill_id)
+        })?;
 
         Ok(bill_id as u64)
     }
@@ -103,60 +109,6 @@ impl Database {
             unit_price: template.unit_price,
             unit: template.unit,
             note: item_db.note,
-        }
-    }
-
-    pub fn get_bill_by_id(&self, id: u64) -> Result<Option<Bill>, Box<dyn Error>> {
-        let mut conn = self.get_conn()?;
-
-        let bill_db: Option<BillDb> = bills::table
-            .filter(bills::id.eq(id as i32))
-            .first::<BillDb>(&mut conn)
-            .optional()?;
-
-        if let Some(b) = bill_db {
-            let status = match b.status.as_str() {
-                "Draft" => BillStatus::Draft,
-                "Sent" => BillStatus::Sent,
-                "Paid" => BillStatus::Paid,
-                "Overdue" => BillStatus::Overdue,
-                _ => BillStatus::Draft,
-            };
-
-            let items_db: Vec<(BillItemDb, ItemTemplateDb)> = bill_items::table
-                .inner_join(item_templates::table)
-                .filter(bill_items::bill_id.eq(id as i32))
-                .load::<(BillItemDb, ItemTemplateDb)>(&mut conn)?;
-
-            let items: Vec<BillItem> = items_db.into_iter()
-                .map(|(item_db, template)| Self::bill_item_from_row(item_db, template))
-                .collect();
-
-            let pdf_created_at = b.pdf_created_at.and_then(|s| {
-                chrono::DateTime::parse_from_rfc3339(&s)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&chrono::Local))
-            });
-
-            Ok(Some(Bill {
-                id: b.id as u64,
-                client_id: b.client_id as u64,
-                date: chrono::DateTime::parse_from_rfc3339(&b.date)
-                    .unwrap()
-                    .with_timezone(&chrono::Local),
-                due_date: chrono::DateTime::parse_from_rfc3339(&b.due_date)
-                    .unwrap()
-                    .with_timezone(&chrono::Local),
-                reference: b.reference,
-                iban: b.iban,
-                notes: b.notes,
-                status,
-                items,
-                pdf_data: b.pdf_data,
-                pdf_created_at,
-            }))
-        } else {
-            Ok(None)
         }
     }
 
@@ -221,11 +173,13 @@ impl Database {
     pub fn delete_bill(&self, id: u64) -> Result<(), Box<dyn Error>> {
         let mut conn = self.get_conn()?;
 
-        diesel::delete(bill_items::table.filter(bill_items::bill_id.eq(id as i32)))
-            .execute(&mut conn)?;
-
-        diesel::delete(bills::table.filter(bills::id.eq(id as i32)))
-            .execute(&mut conn)?;
+        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            diesel::delete(bill_items::table.filter(bill_items::bill_id.eq(id as i32)))
+                .execute(conn)?;
+            diesel::delete(bills::table.filter(bills::id.eq(id as i32)))
+                .execute(conn)?;
+            Ok(())
+        })?;
 
         Ok(())
     }

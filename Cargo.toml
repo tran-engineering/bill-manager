@@ -25,3 +25,4 @@ iso_11649 = "0.1.2"
 iban = "0.2.0"
 typst-kit = { version = "0.15.1", features = ["scan-fonts", "embedded-fonts"] }
 time = "0.3.55"
+notify-rust = "4.19"

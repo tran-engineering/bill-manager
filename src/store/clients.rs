@@ -127,14 +127,4 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_next_client_id(&self) -> Result<u64, Box<dyn Error>> {
-        let mut conn = self.get_conn()?;
-
-        let max_id: Option<Option<i32>> = clients::table
-            .select(diesel::dsl::max(clients::id))
-            .first(&mut conn)
-            .optional()?;
-
-        Ok((max_id.flatten().unwrap_or(0) + 1) as u64)
-    }
 }

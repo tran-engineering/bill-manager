@@ -32,10 +32,8 @@ cargo test
 **Layered architecture with in-memory caching.** Dependencies point one way:
 
 ```
-shell --> app --> store   --> domain
-           |  \--> invoice --> domain, pdf
-           v
-           ui --> app, domain
+shell --> workspace::view --> workspace --> store   --> domain
+                                         \--> invoice --> domain, pdf
 ```
 
 `domain` depends on no other crate module. Keep it free of egui, Diesel and Typst.
@@ -54,42 +52,45 @@ shell --> app --> store   --> domain
    - `Database` methods are split over several `impl Database` blocks, one file per concern: `open.rs` (open/create), `settings.rs`, `clients.rs`, `bills.rs`, `templates.rs`. Row <-> domain conversion lives next to the queries in the entity file
 
 3. **Shell** (`src/shell/`: `mod.rs`, `config.rs`)
-   - `AppShell` is the only `eframe::App`. It owns the shared `Arc<TypstWorld>`, the File menu (New... / Open... / Close; Close forgets the remembered path), the start screen, and `Option<Session>` (an open `BillManagerApp` plus its path)
-   - Switching databases builds a fresh `BillManagerApp::load(db, typst)` and replaces the old one only on success, which also resets all UI state
+   - `AppShell` is the only `eframe::App`. It owns the shared `Arc<TypstWorld>`, the File menu (New... / Open... / Close; Close forgets the remembered path), the start screen, and `Option<Session>` (an open `WorkspaceView` plus its path)
+   - Opening or switching databases calls `Workspace::load(db, typst)` and replaces the session only if that succeeds, which also resets all UI state. If loading fails, the current session stays open and the error is shown (at startup: on the start screen)
    - The last opened path is stored in `<config dir>/bill-manager/config.json` (`AppConfig`) and reopened on startup. With nothing remembered, the start screen is shown
 
-4. **Application State** (`src/app.rs`)
-   - `BillManagerApp` holds both database reference AND in-memory caches
-   - Caches must be kept in sync with database on all mutations
-   - Pattern: Always update DB first, then update in-memory cache
-   - Database access through `Arc<Mutex<Database>>` for thread-safety
+4. **Workspace** (`src/workspace/mod.rs`, no egui)
+   - `Workspace` is one open database: it owns the `Database` (plain, no mutex; the app is single-threaded and `Database` pools its connections), the shared `Arc<TypstWorld>` and the in-memory cache of clients, bills, item templates and settings
+   - The cache is the single source of truth for what the window shows (see Data Flow Pattern)
+   - Read accessors (`clients()`, `bills()`, `client(id)`, ...) and operations returning `Result<_, String>` with a user-readable message: add/update/delete for each entity, `set_bill_status`, `save_settings`, `generate_pdf`, `pdf_export` (bytes and suggested filename; no dialog)
+   - Tests run against a real temporary database (`Database::create_new`) and force write failures by dropping a table through a second connection
 
-5. **UI Layer** (`src/ui.rs`)
-   - egui-based immediate mode GUI
-   - `BillManagerApp::show(ui)` draws the tabs and dialogs; `AppShell` calls it each frame
-   - UI reads from database via `app.get_bills()` (not from cache directly)
+5. **View** (`src/workspace/view/`)
+   - `WorkspaceView` holds the `Workspace`, the selected tab, the open forms (`Option<Form<T>>`: open while `Some`, with the form's own `validation` message), the settings buffer, the toasts and the notifier. `show(ui)` is called by `AppShell` each frame
+   - One file per tab: `bills.rs`, `clients.rs`, `templates.rs`, `settings.rs`. Each reads only from the workspace cache
    - Uses deferred mutation pattern: collects actions during render, applies after
+   - Feedback for actions (spec `action-feedback`):
+     - Every failed operation becomes an error toast (`toast.rs`): it stays until dismissed, and identical messages are merged with a counter
+     - A form closes only when saving succeeded; on failure the input stays. Validation messages stay inside the form
+     - PDF generated / PDF saved are sent as OS notifications (`notify.rs`, `notify-rust`). If sending fails, an info toast is shown instead, which disappears after 4 s
+     - The PDF save dialog (`rfd`) lives in `bills.rs`
 
 ### Data Flow Pattern
 
-**Read Operations:**
+**Read Operations:** the view reads only from the `Workspace` cache. It never queries the database while drawing.
 ```rust
-// UI should fetch fresh data from DB, not use app.bills directly
-let bills = app.get_bills().unwrap_or_default();
+for bill in view.ws.bills() { /* ... */ }
 ```
 
-**Write Operations:**
+**Write Operations:** write to the database first, update the cache only if that succeeded, and return the error otherwise. A failed operation leaves the cache unchanged, so the window always shows what is stored.
 ```rust
-// 1. Write to database
-let db = self.db.lock().unwrap();
-db.save_bill(&bill)?;
-drop(db);
-
-// 2. Update in-memory cache
-if let Some(pos) = self.bills.iter().position(|b| b.id == bill.id) {
-    self.bills[pos] = bill;
+pub fn delete_bill(&mut self, id: u64) -> Result<(), String> {
+    self.db
+        .delete_bill(id)
+        .map_err(|e| format!("Could not delete bill: {e}"))?;  // 1. database
+    self.bills.retain(|b| b.id != id);                          // 2. cache
+    Ok(())
 }
 ```
+
+Cache exactly what the database stores (e.g. `save_bill` drops items without a template, so the workspace caches the bill without them). Store writes that need several statements run in one transaction (`save_bill`, `delete_bill`), so a failure leaves nothing half-written.
 
 ### Core Data Models
 
@@ -117,7 +118,7 @@ if let Some(pos) = self.bills.iter().position(|b| b.id == bill.id) {
    - `TypstWorld` is a reusable compiler: create once, then `compile_pdf(&[u8]) -> Result<Vec<u8>, TypstError>` any number of times
    - Fonts are scanned and the package cache located at construction; each compile gets its own short-lived `World` view holding the source
    - Local files (e.g. `logo.svg`) resolve relative to the world's root (`templates/`)
-   - `AppShell` builds one instance at startup and shares it (`Arc`) with every `BillManagerApp` session (`app.typst`), so switching databases does not repeat the font scan
+   - `AppShell` builds one instance at startup and shares it (`Arc`) with every `Workspace`, so switching databases does not repeat the font scan
    - Result stored in database via `save_bill_pdf()` and cached in the bill object
    - Packages are not downloaded automatically; a missing package errors with download instructions
 
@@ -150,17 +151,9 @@ if let Some(pos) = self.bills.iter().position(|b| b.id == bill.id) {
 - `sanitize_filename()` handles cross-platform path safety
 - Replaces problematic characters: `/ \ : * ? " < > |`
 - Normalizes whitespace and removes consecutive underscores
-- Used for PDF export filenames (in `app.rs`)
+- Used for PDF export filenames (in `src/workspace/mod.rs`)
 
 ## Important Patterns
-
-### Mutex Handling
-Always drop mutex guards explicitly before long operations:
-```rust
-let db = self.db.lock().unwrap();
-let result = db.operation();
-drop(db);  // Explicit drop before next operation
-```
 
 ### UI State Management
 egui uses immediate mode rendering - collect mutations during render pass, apply afterward:
@@ -172,14 +165,16 @@ if ui.button("Delete").clicked() {
 }
 // ... after render ...
 if let Some(id) = item_to_delete {
-    app.delete_item(id);
+    let result = view.ws.delete_item_template(id);
+    view.report(result);  // Err --> error toast
 }
 ```
 
 ### Error Handling
 - Database operations return `Result<T, Box<dyn Error>>`
-- UI-facing methods return `Result<T, String>` for display
-- Use `.map_err(|e| format!("Context: {}", e))` when converting
+- `Workspace` operations return `Result<T, String>` with a message meant for the user; convert with `.map_err(|e| format!("Could not ...: {e}"))`
+- Never `.expect()`, `.unwrap()` or `.ok()` a database or PDF result in `workspace`: return it, and let the view turn it into an error toast
+- Do not `println!` results: successes the user cannot see in the window go through `notify::success`
 
 ## Diesel Migrations
 
