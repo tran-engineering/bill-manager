@@ -86,16 +86,19 @@ if let Some(pos) = self.bills.iter().position(|b| b.id == bill.id) {
 
 **Two-step process using Typst:**
 
-1. **Template rendering** (`src/pdf.rs`):
+1. **Template rendering** (`src/invoice.rs`):
    - Uses Typst templates (expected in `templates/` directory)
    - `text_placeholder` crate for variable substitution
    - QR bill rendered by the `payqr-swiss` Typst package
-   - Custom `TypstWorld` implementation for package management
+   - `generate_bill_pdf(&TypstWorld, bill, client, creditor)` fills the template and hands it to the world
 
-2. **PDF compilation**:
-   - Typst compiles template to PDF
-   - Result stored in database via `save_bill_pdf()`
-   - PDF data cached in bill object
+2. **PDF compilation** (`src/pdf/`, bill-agnostic: only compiles Typst source):
+   - `TypstWorld` is a reusable compiler: create once, then `compile_pdf(&[u8]) -> Result<Vec<u8>, TypstError>` any number of times
+   - Fonts are scanned and the package cache located at construction; each compile gets its own short-lived `World` view holding the source
+   - Local files (e.g. `logo.svg`) resolve relative to the world's root (`templates/`)
+   - `BillManagerApp` owns one instance (`app.typst`), built at startup
+   - Result stored in database via `save_bill_pdf()` and cached in the bill object
+   - Packages are not downloaded automatically; a missing package errors with download instructions
 
 **Package cache location:** `~/.cache/typst/packages/` (or system equivalent)
 

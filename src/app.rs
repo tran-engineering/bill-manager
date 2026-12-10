@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use iso_11649::RfCreditorReference;
 use iban::Iban;
 
+use crate::pdf::TypstWorld;
 use crate::db::Database;
 use crate::types::Address;
 
@@ -229,6 +230,9 @@ pub struct BillManagerApp {
 
     // Database
     pub db: Arc<Mutex<Database>>,
+
+    // Typst compiler, built once (font scan) and reused for every PDF
+    pub typst: TypstWorld,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -299,6 +303,7 @@ impl BillManagerApp {
             creditor_address,
             default_iban,
             db,
+            typst: TypstWorld::new("templates"),
         }
     }
 
@@ -417,7 +422,7 @@ impl BillManagerApp {
             .ok_or_else(|| "Client not found".to_string())?;
 
         // Generate PDF in memory
-        let pdf_data = crate::pdf::generate_bill_pdf(&bill, client, &self.creditor_address)?;
+        let pdf_data = crate::invoice::generate_bill_pdf(&self.typst, &bill, client, &self.creditor_address)?;
         let now = Local::now();
 
         // Save to database

@@ -1,5 +1,6 @@
 mod app;
 mod db;
+mod invoice;
 mod models;
 mod pdf;
 mod schema;

@@ -1,4 +1,4 @@
-#import "@preview/payqr-swiss:0.4.0": swiss-qr-bill
+#import "@preview/payqr-swiss:0.6.0": swiss-qr-bill
 
 #set page(
   paper: "a4",
@@ -14,33 +14,104 @@
   )
 ]
 #set text(size: 9pt)
-*Rechnungssteller*
 
-{{creditor-name}} \
-{{creditor-street}} {{creditor-building}} \
-{{creditor-postal-code}} {{creditor-city}} \
-{{creditor-country}}
+// Address lines; empty lines are skipped and the country is left out for
+// domestic (CH) addresses, as Swiss Post recommends.
+#let address(name, street, building, postal-code, city, country) = {
+  let lines = (
+    name,
+    (street + " " + building).trim(),
+    (postal-code + " " + city).trim(),
+  )
+  if upper(country.trim()) != "CH" {
+    lines.push(country)
+  }
+  lines.filter(line => line.trim() != "").join(linebreak())
+}
 
-#columns(2)[
-  #set text(size: 9pt)
-  *Kunde*
+// Envelope window (Swiss C5/C4, window right). Measured from the page's
+// top-left corner; adjust to your envelopes.
+#let window-x = 118mm
+#let window-y = 50mm
+#let window-width = 82mm
+#let window-height = 45mm
+#let page-margin = 10mm
 
-  {{client-name}} \
-  {{client-street}} {{client-building}} \
-  {{client-postal-code}} {{client-city}} \
-  {{client-country}}
-
-
-  #colbreak()
-  *Rechnungsadresse*
-
-  {{debtor-name}} \
-  {{debtor-street}} {{debtor-building}} \
-  {{debtor-postal-code}} {{debtor-city}} \
-  {{debtor-country}}
+// Billing address, positioned to show through the envelope window. Long
+// lines wrap at the window width.
+#place(
+  top + left,
+  dx: window-x - page-margin,
+  dy: window-y - page-margin - 5mm,
+)[
+  #text(size: 7pt)[*Rechnungsadresse*]
+]
+#place(
+  top + left,
+  dx: window-x - page-margin,
+  dy: window-y - page-margin,
+)[
+  #block(width: window-width, height: window-height, clip: true)[
+    #address(
+      "{{debtor-name}}",
+      "{{debtor-street}}",
+      "{{debtor-building}}",
+      "{{debtor-postal-code}}",
+      "{{debtor-city}}",
+      "{{debtor-country}}",
+    )
+  ]
 ]
 
-#box(width: 90%, inset: (top: 2em))[
+// Left column: kept narrower than the gap to the window so nothing runs
+// underneath it.
+#let left-column = block(width: 85mm)[
+  *Rechnungssteller*
+
+  #address(
+    "{{creditor-name}}",
+    "{{creditor-street}}",
+    "{{creditor-building}}",
+    "{{creditor-postal-code}}",
+    "{{creditor-city}}",
+    "{{creditor-country}}",
+  )
+
+  *Kunde*
+
+  #address(
+    "{{client-name}}",
+    "{{client-street}}",
+    "{{client-building}}",
+    "{{client-postal-code}}",
+    "{{client-city}}",
+    "{{client-country}}",
+  )
+]
+
+// Show the left column, then continue below the window however short the
+// column is. Measuring the column (instead of a position after it) keeps the
+// layout stable: the added space never moves what is measured.
+#context {
+  let top = here().position().y
+  let bottom = top + measure(left-column).height
+  let window-bottom = window-y + window-height
+  left-column
+  if bottom < window-bottom {
+    v(window-bottom - bottom)
+  }
+}
+
+#let notes = "{{notes}}"
+#if notes.trim() != "" {
+  block(width: 90%, inset: (top: 2em))[
+    = Bemerkungen
+
+    #notes
+  ]
+}
+
+#block(width: 90%, inset: (top: 2em))[
   = Leistungen
 
   #table(
@@ -58,6 +129,18 @@
     {{table-contents}}
   )
 ]
+
+// The QR bill fills the bottom 105mm of the page. If the content above ends
+// inside that strip (plus a small gap), move the QR bill to the next page.
+// The marker is measured instead of the check itself: the page break would
+// move the check's own position and the layout would never converge.
+#metadata(none) <content-end>
+#context {
+  let qr-bill-top = page.height - 105mm
+  if locate(<content-end>).position().y > qr-bill-top - 5mm {
+    pagebreak()
+  }
+}
 
 #place(
   bottom + left,
@@ -83,5 +166,6 @@
     reference-type: "{{reference-type}}",
     reference: "{{reference}}",
     additional-info: "{{additional-info}}",
+    language: "de",
   )
 ]
