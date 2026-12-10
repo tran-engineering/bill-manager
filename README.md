@@ -51,14 +51,26 @@ cargo run --release
 ./target/release/bill-manager
 ```
 
-The application looks up `bills.db` and `templates/` relative to the **current working directory**, so always start it from the directory that contains `templates/` (see [Data Storage](#data-storage)).
+The application looks up `templates/` relative to the **current working directory**, so always start it from the directory that contains `templates/` (see [Data Storage](#data-storage)).
+
+### Choosing a Database
+
+All data lives in one SQLite database file, and you choose which one the app works on:
+
+- On the first start, the app shows a start screen. Choose **Create new database...** to start fresh, or **Open existing database...** to use a file you already have.
+- The app remembers the last database it opened and reopens it automatically on the next start. If that file has been moved or deleted, it shows the start screen again and explains why.
+- Use **File → New...** or **File → Open...** at any time to switch to another database, for example one per business or per year. The window title shows which file is open. **File → Close** returns to the start screen, and the closed file is not reopened on the next start.
+- **Open...** only accepts bill manager databases. Other files are rejected and left unchanged. **New...** never overwrites an existing file.
+
+**Upgrading from an earlier version:** the app no longer opens `bills.db` from the working directory by itself. On the first start after upgrading, choose **Open existing database...** and select your existing `bills.db`. From then on it is remembered.
 
 ### First Time Setup
 
-1. Open the **Settings** tab
-2. Enter your creditor address (name, street, building number, postal code, city, country)
-3. Enter your default IBAN
-4. Optionally replace `templates/logo.svg` with your own logo
+1. Create or open a database (see above)
+2. Open the **Settings** tab
+3. Enter your creditor address (name, street, building number, postal code, city, country)
+4. Enter your default IBAN
+5. Optionally replace `templates/logo.svg` with your own logo
 
 ### Creating an Invoice
 
@@ -73,13 +85,14 @@ The application looks up `bills.db` and `templates/` relative to the **current w
 
 | What | Location |
 |------|----------|
-| Database | `bills.db` in the current working directory |
+| Database | Any file you choose (see [Choosing a Database](#choosing-a-database)) |
+| Last opened database | `<config dir>/bill-manager/config.json`, e.g. `~/.config/bill-manager/config.json` on Linux, `~/Library/Application Support/bill-manager/config.json` on macOS, `%APPDATA%\bill-manager\config.json` on Windows |
 | Templates | `templates/` in the current working directory (`qr_bill.tpl`, `logo.svg`) |
 | Typst packages | `<cache dir>/typst/packages/`, e.g. `~/.cache/typst/packages/` on Linux, `~/Library/Caches/typst/packages/` on macOS, `%LOCALAPPDATA%\typst\packages\` on Windows |
 
-The database is a single SQLite file holding all clients, bills, item templates, settings, and generated PDFs. It is created automatically on first launch, and database migrations are embedded in the binary and applied on startup.
+A database is a single SQLite file holding all clients, bills, item templates, settings, and generated PDFs. It is only created when you choose **New...**. Database migrations are embedded in the binary and applied whenever a database is opened, so files from older versions are upgraded automatically.
 
-Because the path is relative, starting the application from a different directory creates a new, empty `bills.db` there. To back up your data, copy `bills.db` while the application is closed.
+To back up your data, copy the database file while the application is closed.
 
 ## Development
 

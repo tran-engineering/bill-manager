@@ -232,7 +232,7 @@ pub struct BillManagerApp {
     pub db: Arc<Mutex<Database>>,
 
     // Typst compiler, built once (font scan) and reused for every PDF
-    pub typst: TypstWorld,
+    pub typst: Arc<TypstWorld>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -250,9 +250,9 @@ impl Default for Tab {
 }
 
 impl BillManagerApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        // Initialize database
-        let db = Database::new("bills.db").expect("Failed to open database");
+    /// Builds the app for an already opened database. The Typst world is shared
+    /// across databases so switching files does not repeat the font scan.
+    pub fn load(db: Database, typst: Arc<TypstWorld>) -> Self {
         let db = Arc::new(Mutex::new(db));
 
         // Load data from database
@@ -303,7 +303,7 @@ impl BillManagerApp {
             creditor_address,
             default_iban,
             db,
-            typst: TypstWorld::new("templates"),
+            typst,
         }
     }
 

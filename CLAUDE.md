@@ -29,22 +29,28 @@ cargo test
 
 ### Application Structure
 
-**Three-layer architecture with in-memory caching:**
+**Layered architecture with in-memory caching:**
 
 1. **Database Layer** (`src/db.rs`)
    - Diesel ORM with SQLite backend
    - Manages persistence for clients, bills, item templates, and settings
    - Connection pooling via `r2d2`
-   - Database file: `bills.db` (created automatically)
-   - All database methods return `Result<T, Box<dyn Error>>`
+   - Database file is chosen by the user. There is no default path, and no file is created implicitly
+   - Entry points: `Database::open_existing(path)` (existing file only; checks for the `bills` and `__diesel_schema_migrations` tables before migrating, so unrelated files are never modified) and `Database::create_new(path)` (refuses existing paths)
+   - Both return `Result<Database, DbOpenError>`; all other database methods return `Result<T, Box<dyn Error>>`
 
-2. **Application State** (`src/app.rs`)
+2. **Shell** (`src/shell.rs`, `src/config.rs`)
+   - `AppShell` is the `eframe::App`. It owns the shared `Arc<TypstWorld>`, the File menu (New... / Open... / Close; Close forgets the remembered path), the start screen, and `Option<Session>` (an open `BillManagerApp` plus its path)
+   - Switching databases builds a fresh `BillManagerApp::load(db, typst)` and replaces the old one only on success, which also resets all UI state
+   - The last opened path is stored in `<config dir>/bill-manager/config.json` (`AppConfig`) and reopened on startup. With nothing remembered, the start screen is shown
+
+3. **Application State** (`src/app.rs`)
    - `BillManagerApp` holds both database reference AND in-memory caches
    - Caches must be kept in sync with database on all mutations
    - Pattern: Always update DB first, then update in-memory cache
    - Database access through `Arc<Mutex<Database>>` for thread-safety
 
-3. **UI Layer** (`src/ui.rs`)
+4. **UI Layer** (`src/ui.rs`)
    - egui-based immediate mode GUI
    - UI reads from database via `app.get_bills()` (not from cache directly)
    - Uses deferred mutation pattern: collects actions during render, applies after
@@ -96,7 +102,7 @@ if let Some(pos) = self.bills.iter().position(|b| b.id == bill.id) {
    - `TypstWorld` is a reusable compiler: create once, then `compile_pdf(&[u8]) -> Result<Vec<u8>, TypstError>` any number of times
    - Fonts are scanned and the package cache located at construction; each compile gets its own short-lived `World` view holding the source
    - Local files (e.g. `logo.svg`) resolve relative to the world's root (`templates/`)
-   - `BillManagerApp` owns one instance (`app.typst`), built at startup
+   - `AppShell` builds one instance at startup and shares it (`Arc`) with every `BillManagerApp` session (`app.typst`), so switching databases does not repeat the font scan
    - Result stored in database via `save_bill_pdf()` and cached in the bill object
    - Packages are not downloaded automatically; a missing package errors with download instructions
 

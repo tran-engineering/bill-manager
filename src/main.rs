@@ -1,13 +1,15 @@
 mod app;
+mod config;
 mod db;
 mod invoice;
 mod models;
 mod pdf;
+mod shell;
 mod schema;
 mod types;
 mod ui;
 
-use app::BillManagerApp;
+use shell::AppShell;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -20,6 +22,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Bill Manager",
         options,
-        Box::new(|cc| Ok(Box::new(BillManagerApp::new(cc)))),
+        Box::new(|_cc| Ok(Box::new(AppShell::new()))),
     )
 }
