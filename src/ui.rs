@@ -1,10 +1,13 @@
 use eframe::egui;
 use chrono::Datelike;
 
-use crate::app::{Bill, BillItem, BillManagerApp, BillStatus, Client, ItemTemplate, Tab, validate_iban};
+use crate::app::{BillManagerApp, Tab};
+use crate::domain::{Bill, BillItem, BillStatus, Client, ItemTemplate, validate_iban};
 
-impl eframe::App for BillManagerApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl BillManagerApp {
+    /// Draws the open database's tabs and dialogs. Called by `AppShell`, the
+    /// only `eframe::App`.
+    pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
 
         egui::Panel::top("top_panel").show(ui, |ui| {

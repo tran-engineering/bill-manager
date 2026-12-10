@@ -7,9 +7,12 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::app::BillManagerApp;
-use crate::config::AppConfig;
-use crate::db::{Database, DbOpenError};
+use crate::store::{Database, DbOpenError};
 use crate::pdf::TypstWorld;
+
+mod config;
+
+use config::AppConfig;
 
 const APP_NAME: &str = "Bill Manager";
 
@@ -159,7 +162,7 @@ fn show_error(ui: &mut egui::Ui, error: &str) {
 }
 
 impl eframe::App for AppShell {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut action: Option<FileAction> = None;
         let mut dismiss_error = false;
@@ -193,7 +196,7 @@ impl eframe::App for AppShell {
         });
 
         match &mut self.session {
-            Some(session) => eframe::App::ui(&mut session.app, ui, frame),
+            Some(session) => session.app.show(ui),
             None => {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.vertical_centered(|ui| {

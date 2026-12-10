@@ -29,29 +29,44 @@ cargo test
 
 ### Application Structure
 
-**Layered architecture with in-memory caching:**
+**Layered architecture with in-memory caching.** Dependencies point one way:
 
-1. **Database Layer** (`src/db.rs`)
-   - Diesel ORM with SQLite backend
+```
+shell --> app --> store   --> domain
+           |  \--> invoice --> domain, pdf
+           v
+           ui --> app, domain
+```
+
+`domain` depends on no other crate module. Keep it free of egui, Diesel and Typst.
+
+1. **Domain** (`src/domain/`)
+   - Plain types and rules: `Address`, `Client`, `Bill`, `BillItem`, `BillStatus`, `ItemTemplate`, `validate_iban`, `Bill::generate_scor_reference`
+   - One file per entity; `domain/mod.rs` re-exports everything, so import via `crate::domain::{...}`
+
+2. **Database Layer** (`src/store/`)
+   - Diesel ORM with SQLite backend. `store` is the only module that uses Diesel: `models.rs` (row structs) and `schema.rs` are private to it, and it exports only `Database` and `DbOpenError`
    - Manages persistence for clients, bills, item templates, and settings
    - Connection pooling via `r2d2`
    - Database file is chosen by the user. There is no default path, and no file is created implicitly
    - Entry points: `Database::open_existing(path)` (existing file only; checks for the `bills` and `__diesel_schema_migrations` tables before migrating, so unrelated files are never modified) and `Database::create_new(path)` (refuses existing paths)
    - Both return `Result<Database, DbOpenError>`; all other database methods return `Result<T, Box<dyn Error>>`
+   - `Database` methods are split over several `impl Database` blocks, one file per concern: `open.rs` (open/create), `settings.rs`, `clients.rs`, `bills.rs`, `templates.rs`. Row <-> domain conversion lives next to the queries in the entity file
 
-2. **Shell** (`src/shell.rs`, `src/config.rs`)
-   - `AppShell` is the `eframe::App`. It owns the shared `Arc<TypstWorld>`, the File menu (New... / Open... / Close; Close forgets the remembered path), the start screen, and `Option<Session>` (an open `BillManagerApp` plus its path)
+3. **Shell** (`src/shell/`: `mod.rs`, `config.rs`)
+   - `AppShell` is the only `eframe::App`. It owns the shared `Arc<TypstWorld>`, the File menu (New... / Open... / Close; Close forgets the remembered path), the start screen, and `Option<Session>` (an open `BillManagerApp` plus its path)
    - Switching databases builds a fresh `BillManagerApp::load(db, typst)` and replaces the old one only on success, which also resets all UI state
    - The last opened path is stored in `<config dir>/bill-manager/config.json` (`AppConfig`) and reopened on startup. With nothing remembered, the start screen is shown
 
-3. **Application State** (`src/app.rs`)
+4. **Application State** (`src/app.rs`)
    - `BillManagerApp` holds both database reference AND in-memory caches
    - Caches must be kept in sync with database on all mutations
    - Pattern: Always update DB first, then update in-memory cache
    - Database access through `Arc<Mutex<Database>>` for thread-safety
 
-4. **UI Layer** (`src/ui.rs`)
+5. **UI Layer** (`src/ui.rs`)
    - egui-based immediate mode GUI
+   - `BillManagerApp::show(ui)` draws the tabs and dialogs; `AppShell` calls it each frame
    - UI reads from database via `app.get_bills()` (not from cache directly)
    - Uses deferred mutation pattern: collects actions during render, applies after
 
@@ -79,9 +94,9 @@ if let Some(pos) = self.bills.iter().position(|b| b.id == bill.id) {
 ### Core Data Models
 
 **Dual model pattern for each entity:**
-- Application models (`app.rs`): `Client`, `Bill`, `ItemTemplate` - Used in UI and business logic
-- Database models (`models.rs`): `ClientDb`, `BillDb`, `ItemTemplateDb` - Diesel representations
-- Conversion happens in `db.rs` methods
+- Domain models (`src/domain/`): `Client`, `Bill`, `BillItem`, `ItemTemplate` - Used in UI and business logic
+- Database models (`src/store/models.rs`): `ClientDb`, `BillDb`, `BillItemDb`, `ItemTemplateDb` - Diesel representations
+- Conversion happens in the `src/store/` entity files (`clients.rs`, `bills.rs`, `templates.rs`)
 
 **Bill lifecycle:**
 1. Draft → Sent → Paid/Overdue (tracked via `BillStatus` enum)
@@ -112,11 +127,12 @@ if let Some(pos) = self.bills.iter().position(|b| b.id == bill.id) {
 
 **Key tables managed by Diesel:**
 - `clients` - Customer information with separate billing addresses
-- `bills` - Invoices with JSON-serialized line items
+- `bills` - Invoices (header data, status, generated PDF)
+- `bill_items` - Line items of a bill: `bill_id`, `item_template_id`, `quantity`, `note`
 - `item_templates` - Reusable line item templates
 - `settings` - Key-value store for app configuration (creditor address, default IBAN)
 
-**Important:** Bill items are stored as JSON string in `bills.items` column, not normalized.
+**Important:** A bill item stores only the template reference, quantity and note. Item type, unit price and unit are joined from `item_templates` when bills are read, so editing a template changes how existing bills read back (the stored PDF is not regenerated).
 
 ### Special Features
 
@@ -128,13 +144,13 @@ if let Some(pos) = self.bills.iter().position(|b| b.id == bill.id) {
 **IBAN Validation:**
 - Uses `iban` crate for validation
 - Supports formatted input (with spaces)
-- Function: `validate_iban()` in `app.rs`
+- Function: `validate_iban()` in `src/domain/iban.rs`
 
 **Filename Sanitization:**
 - `sanitize_filename()` handles cross-platform path safety
 - Replaces problematic characters: `/ \ : * ? " < > |`
 - Normalizes whitespace and removes consecutive underscores
-- Used for PDF export filenames
+- Used for PDF export filenames (in `app.rs`)
 
 ## Important Patterns
 
@@ -170,4 +186,4 @@ if let Some(id) = item_to_delete {
 Migrations are embedded in binary via `embed_migrations!` macro. They run automatically on first database connection. Schema changes require:
 1. Create migration: `diesel migration generate migration_name`
 2. Rebuild to embed new migrations
-3. Schema is auto-regenerated in `src/schema.rs`
+3. Schema is auto-regenerated in `src/store/schema.rs` (set in `diesel.toml`)

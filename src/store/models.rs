@@ -1,5 +1,5 @@
 use diesel::prelude::*;
-use crate::schema::*;
+use super::schema::*;
 
 // Database models (for Diesel)
 

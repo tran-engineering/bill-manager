@@ -1,12 +1,9 @@
 mod app;
-mod config;
-mod db;
+mod domain;
 mod invoice;
-mod models;
 mod pdf;
 mod shell;
-mod schema;
-mod types;
+mod store;
 mod ui;
 
 use shell::AppShell;

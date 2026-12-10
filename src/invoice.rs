@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 
-use crate::app::{Bill, Client};
-use crate::types::Address;
+use crate::domain::{Address, Bill, Client};
 
 use text_placeholder::Template;
 
@@ -120,7 +119,7 @@ fn create_typst_invoice(bill: &Bill, client: &Client, creditor: &Address) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::BillItem;
+    use crate::domain::BillItem;
 
     fn address(name: &str) -> Address {
         Address::new(
