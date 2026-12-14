@@ -1,91 +1,152 @@
+use chrono::Datelike;
 use diesel::prelude::*;
 use std::collections::HashMap;
 use std::error::Error;
 
 use crate::domain::{Bill, BillItem, BillStatus};
 
-use super::models::{BillDb, BillItemDb, ItemTemplateDb, NewBill, NewBillItem};
-use super::schema::{bill_items, bills, item_templates};
+use super::models::{BillDb, BillItemDb, NewBill, NewBillItem};
+use super::schema::{bill_items, bills};
 use super::Database;
 
+fn status_str(status: BillStatus) -> &'static str {
+    match status {
+        BillStatus::Draft => "Draft",
+        BillStatus::Sent => "Sent",
+        BillStatus::Paid => "Paid",
+        BillStatus::Overdue => "Overdue",
+        BillStatus::Cancelled => "Cancelled",
+    }
+}
+
+/// Replaces all items of a bill (part of the caller's transaction).
+fn replace_items(
+    conn: &mut diesel::SqliteConnection,
+    bill_id: i32,
+    items: &[BillItem],
+) -> Result<(), diesel::result::Error> {
+    diesel::delete(bill_items::table.filter(bill_items::bill_id.eq(bill_id))).execute(conn)?;
+    let new_items: Vec<NewBillItem> = items
+        .iter()
+        .map(|item| NewBillItem {
+            bill_id,
+            item_template_id: item.item_template_id.map(|id| id as i32),
+            item_type: item.item_type.clone(),
+            unit_price: item.unit_price,
+            unit: item.unit.clone(),
+            quantity: item.quantity,
+            note: item.note.clone(),
+        })
+        .collect();
+    if !new_items.is_empty() {
+        diesel::insert_into(bill_items::table).values(&new_items).execute(conn)?;
+    }
+    Ok(())
+}
+
 impl Database {
-    pub fn save_bill(&self, bill: &Bill) -> Result<u64, Box<dyn Error>> {
+    /// Changes only the status column. Leaving `client_id` out of the update
+    /// keeps old bills whose client was deleted changeable: SQLite re-checks a
+    /// foreign key whenever its column is part of an UPDATE.
+    pub fn set_bill_status(&self, id: u64, status: BillStatus) -> Result<(), Box<dyn Error>> {
+        let mut conn = self.get_conn()?;
+        let changed = diesel::update(bills::table.filter(bills::id.eq(id as i32)))
+            .set(bills::status.eq(status_str(status)))
+            .execute(&mut conn)?;
+        if changed == 0 {
+            return Err(format!("bill #{id} not found").into());
+        }
+        Ok(())
+    }
+
+    /// Inserts a new bill with its items and assigns its creditor reference from
+    /// the real id, client and year, all in one transaction. Returns id and
+    /// reference. The bill's own `id` and `reference` are ignored.
+    pub fn insert_bill(&self, bill: &Bill) -> Result<(u64, String), Box<dyn Error>> {
         let mut conn = self.get_conn()?;
 
-        let status_str = match bill.status {
-            BillStatus::Draft => "Draft",
-            BillStatus::Sent => "Sent",
-            BillStatus::Paid => "Paid",
-            BillStatus::Overdue => "Overdue",
-        };
-
-        // One transaction: a failure must not leave the bill row changed
-        // while its items are not.
-        let bill_id = conn.transaction::<i32, diesel::result::Error, _>(|conn| {
-            let bill_id: i32 = if bill.id == 0 {
-                // Insert new bill
-                let new_bill = NewBill {
-                    client_id: bill.client_id as i32,
-                    date: bill.date.to_rfc3339(),
-                    due_date: bill.due_date.to_rfc3339(),
-                    reference: bill.reference.clone(),
-                    iban: bill.iban.clone(),
-                    notes: bill.notes.clone(),
-                    status: status_str.to_string(),
-                    pdf_data: bill.pdf_data.clone(),
-                    pdf_created_at: bill.pdf_created_at.as_ref().map(|dt| dt.to_rfc3339()),
-                };
-
-                diesel::insert_into(bills::table)
-                    .values(&new_bill)
-                    .returning(bills::id)
-                    .get_result::<i32>(conn)?
-            } else {
-                // Update existing bill
-                let bill_db = BillDb {
-                    id: bill.id as i32,
-                    client_id: bill.client_id as i32,
-                    date: bill.date.to_rfc3339(),
-                    due_date: bill.due_date.to_rfc3339(),
-                    reference: bill.reference.clone(),
-                    iban: bill.iban.clone(),
-                    notes: bill.notes.clone(),
-                    status: status_str.to_string(),
-                    pdf_data: bill.pdf_data.clone(),
-                    pdf_created_at: bill.pdf_created_at.as_ref().map(|dt| dt.to_rfc3339()),
-                };
-
-                diesel::update(bills::table.filter(bills::id.eq(bill.id as i32)))
-                    .set(&bill_db)
-                    .execute(conn)?;
-
-                bill.id as i32
+        let saved = conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            let new_bill = NewBill {
+                client_id: bill.client_id as i32,
+                date: bill.date.to_rfc3339(),
+                due_date: bill.due_date.to_rfc3339(),
+                reference: String::new(),
+                iban: bill.iban.clone(),
+                notes: bill.notes.clone(),
+                status: status_str(bill.status).to_string(),
+                pdf_data: bill.pdf_data.clone(),
+                pdf_created_at: bill.pdf_created_at.as_ref().map(|dt| dt.to_rfc3339()),
             };
+            let id = diesel::insert_into(bills::table)
+                .values(&new_bill)
+                .returning(bills::id)
+                .get_result::<i32>(conn)?;
 
-            // Delete existing items and re-insert
-            diesel::delete(bill_items::table.filter(bill_items::bill_id.eq(bill_id)))
+            let reference =
+                Bill::generate_scor_reference(id as u64, bill.client_id, bill.date.year());
+            diesel::update(bills::table.filter(bills::id.eq(id)))
+                .set(bills::reference.eq(&reference))
                 .execute(conn)?;
 
-            let new_items: Vec<NewBillItem> = bill.items.iter()
-                .filter(|item| item.item_template_id != 0)
-                .map(|item| NewBillItem {
-                    bill_id,
-                    item_template_id: item.item_template_id as i32,
-                    quantity: item.quantity,
-                    note: item.note.clone(),
-                })
-                .collect();
-
-            if !new_items.is_empty() {
-                diesel::insert_into(bill_items::table)
-                    .values(&new_items)
-                    .execute(conn)?;
-            }
-
-            Ok(bill_id)
+            replace_items(conn, id, &bill.items)?;
+            Ok((id as u64, reference))
         })?;
 
-        Ok(bill_id as u64)
+        Ok(saved)
+    }
+
+    /// Updates an existing bill and replaces its items in one transaction, so a
+    /// failure leaves nothing half-written. Never changes the reference.
+    pub fn update_bill(&self, bill: &Bill) -> Result<(), Box<dyn Error>> {
+        let mut conn = self.get_conn()?;
+        let id = bill.id as i32;
+
+        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            let changed = diesel::update(bills::table.filter(bills::id.eq(id)))
+                .set((
+                    bills::client_id.eq(bill.client_id as i32),
+                    bills::date.eq(bill.date.to_rfc3339()),
+                    bills::due_date.eq(bill.due_date.to_rfc3339()),
+                    bills::iban.eq(&bill.iban),
+                    bills::notes.eq(&bill.notes),
+                    bills::status.eq(status_str(bill.status)),
+                    bills::pdf_data.eq(&bill.pdf_data),
+                    bills::pdf_created_at.eq(bill.pdf_created_at.as_ref().map(|dt| dt.to_rfc3339())),
+                ))
+                .execute(conn)?;
+            if changed == 0 {
+                return Err(diesel::result::Error::NotFound);
+            }
+            replace_items(conn, id, &bill.items)
+        })?;
+
+        Ok(())
+    }
+
+    /// Stores the bill's final PDF and sets it to Sent, only if it is still
+    /// Draft. Fails without changes otherwise.
+    pub fn mark_sent(
+        &self,
+        id: u64,
+        pdf_data: &[u8],
+        created_at: &chrono::DateTime<chrono::Local>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut conn = self.get_conn()?;
+        let changed = diesel::update(
+            bills::table
+                .filter(bills::id.eq(id as i32))
+                .filter(bills::status.eq(status_str(BillStatus::Draft))),
+        )
+        .set((
+            bills::pdf_data.eq(Some(pdf_data)),
+            bills::pdf_created_at.eq(Some(created_at.to_rfc3339())),
+            bills::status.eq(status_str(BillStatus::Sent)),
+        ))
+        .execute(&mut conn)?;
+        if changed == 0 {
+            return Err(format!("bill #{id} is not a draft").into());
+        }
+        Ok(())
     }
 
     pub fn save_bill_pdf(&self, bill_id: u64, pdf_data: &[u8], created_at: &chrono::DateTime<chrono::Local>) -> Result<(), Box<dyn Error>> {
@@ -101,13 +162,13 @@ impl Database {
         Ok(())
     }
 
-    fn bill_item_from_row(item_db: BillItemDb, template: ItemTemplateDb) -> BillItem {
+    fn bill_item_from_row(item_db: BillItemDb) -> BillItem {
         BillItem {
-            item_template_id: item_db.item_template_id as u64,
-            item_type: template.item_type,
+            item_template_id: item_db.item_template_id.map(|id| id as u64),
+            item_type: item_db.item_type,
             quantity: item_db.quantity,
-            unit_price: template.unit_price,
-            unit: template.unit,
+            unit_price: item_db.unit_price,
+            unit: item_db.unit,
             note: item_db.note,
         }
     }
@@ -119,16 +180,17 @@ impl Database {
             .order(bills::date.desc())
             .load::<BillDb>(&mut conn)?;
 
-        let all_items_db: Vec<(BillItemDb, ItemTemplateDb)> = bill_items::table
-            .inner_join(item_templates::table)
-            .load::<(BillItemDb, ItemTemplateDb)>(&mut conn)?;
+        // Items carry their own values; templates are not joined.
+        let all_items_db: Vec<BillItemDb> = bill_items::table
+            .order(bill_items::id)
+            .load::<BillItemDb>(&mut conn)?;
 
         let mut items_by_bill: HashMap<i32, Vec<BillItem>> = HashMap::new();
-        for (item_db, template) in all_items_db {
+        for item_db in all_items_db {
             items_by_bill
                 .entry(item_db.bill_id)
                 .or_default()
-                .push(Self::bill_item_from_row(item_db, template));
+                .push(Self::bill_item_from_row(item_db));
         }
 
         let bills = bills_db.into_iter().map(|b| {
@@ -137,6 +199,7 @@ impl Database {
                 "Sent" => BillStatus::Sent,
                 "Paid" => BillStatus::Paid,
                 "Overdue" => BillStatus::Overdue,
+                "Cancelled" => BillStatus::Cancelled,
                 _ => BillStatus::Draft,
             };
 
@@ -182,16 +245,5 @@ impl Database {
         })?;
 
         Ok(())
-    }
-
-    pub fn get_next_bill_id(&self) -> Result<u64, Box<dyn Error>> {
-        let mut conn = self.get_conn()?;
-
-        let max_id: Option<Option<i32>> = bills::table
-            .select(diesel::dsl::max(bills::id))
-            .first(&mut conn)
-            .optional()?;
-
-        Ok((max_id.flatten().unwrap_or(0) + 1) as u64)
     }
 }

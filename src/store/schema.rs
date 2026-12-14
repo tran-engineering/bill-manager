@@ -4,7 +4,10 @@ diesel::table! {
     bill_items (id) {
         id -> Integer,
         bill_id -> Integer,
-        item_template_id -> Integer,
+        item_template_id -> Nullable<Integer>,
+        item_type -> Text,
+        unit_price -> Double,
+        unit -> Text,
         quantity -> Double,
         note -> Text,
     }

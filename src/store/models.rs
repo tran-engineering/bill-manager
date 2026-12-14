@@ -86,7 +86,10 @@ pub struct NewBill {
 pub struct BillItemDb {
     pub id: i32,
     pub bill_id: i32,
-    pub item_template_id: i32,
+    pub item_template_id: Option<i32>,
+    pub item_type: String,
+    pub unit_price: f64,
+    pub unit: String,
     pub quantity: f64,
     pub note: String,
 }
@@ -95,7 +98,10 @@ pub struct BillItemDb {
 #[diesel(table_name = bill_items)]
 pub struct NewBillItem {
     pub bill_id: i32,
-    pub item_template_id: i32,
+    pub item_template_id: Option<i32>,
+    pub item_type: String,
+    pub unit_price: f64,
+    pub unit: String,
     pub quantity: f64,
     pub note: String,
 }

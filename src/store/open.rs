@@ -8,6 +8,19 @@ use std::path::{Path, PathBuf};
 
 use super::{Database, MIGRATIONS};
 
+/// Enforces foreign keys on every pooled connection (SQLite's default is off).
+#[derive(Debug)]
+struct ForeignKeys;
+
+impl r2d2::CustomizeConnection<SqliteConnection, r2d2::Error> for ForeignKeys {
+    fn on_acquire(&self, conn: &mut SqliteConnection) -> Result<(), r2d2::Error> {
+        diesel::sql_query("PRAGMA foreign_keys = ON")
+            .execute(conn)
+            .map(|_| ())
+            .map_err(r2d2::Error::QueryError)
+    }
+}
+
 /// Why a database file could not be opened or created.
 #[derive(Debug)]
 pub enum DbOpenError {
@@ -109,14 +122,20 @@ impl Database {
 
     fn connect_and_migrate(path: &Path) -> Result<Self, DbOpenError> {
         let other = |e: &dyn fmt::Display| DbOpenError::Other(path.to_path_buf(), e.to_string());
+        let url = path_str(path)?;
 
-        let manager = ConnectionManager::<SqliteConnection>::new(path_str(path)?);
-        let pool = r2d2::Pool::builder().build(manager).map_err(|e| other(&e))?;
-
-        let mut conn = pool.get().map_err(|e| other(&e))?;
+        // Migrations run with foreign keys off: some rebuild tables, and SQLite
+        // ignores the pragma inside the transaction each migration runs in.
+        let mut conn = SqliteConnection::establish(url).map_err(|e| other(&e))?;
         conn.run_pending_migrations(MIGRATIONS)
             .map_err(|e| other(&format!("failed to run migrations: {}", e)))?;
         drop(conn);
+
+        let manager = ConnectionManager::<SqliteConnection>::new(url);
+        let pool = r2d2::Pool::builder()
+            .connection_customizer(Box::new(ForeignKeys))
+            .build(manager)
+            .map_err(|e| other(&e))?;
 
         Ok(Database { pool })
     }

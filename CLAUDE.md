@@ -40,12 +40,14 @@ shell --> workspace::view --> workspace --> store   --> domain
 
 1. **Domain** (`src/domain/`)
    - Plain types and rules: `Address`, `Client`, `Bill`, `BillItem`, `BillStatus`, `ItemTemplate`, `validate_iban`, `Bill::generate_scor_reference`
+   - Lifecycle rules live here: `BillStatus::can_change_to` / `next_choices`, `Bill::is_locked`, `Bill::duplicate`, `Bill::without_blank_items`
    - One file per entity; `domain/mod.rs` re-exports everything, so import via `crate::domain::{...}`
 
 2. **Database Layer** (`src/store/`)
    - Diesel ORM with SQLite backend. `store` is the only module that uses Diesel: `models.rs` (row structs) and `schema.rs` are private to it, and it exports only `Database` and `DbOpenError`
    - Manages persistence for clients, bills, item templates, and settings
-   - Connection pooling via `r2d2`
+   - Connection pooling via `r2d2`. Every pooled connection enables `PRAGMA foreign_keys` (`ForeignKeys` customizer in `open.rs`); migrations run first on a separate plain connection, because the pragma has no effect inside a migration's transaction
+   - Bill writes: `insert_bill` (assigns the reference from the new id in the same transaction), `update_bill` (never writes the reference), `set_bill_status` and `mark_sent` (write only their own columns, so bills whose client was deleted before foreign keys were enforced stay changeable)
    - Database file is chosen by the user. There is no default path, and no file is created implicitly
    - Entry points: `Database::open_existing(path)` (existing file only; checks for the `bills` and `__diesel_schema_migrations` tables before migrating, so unrelated files are never modified) and `Database::create_new(path)` (refuses existing paths)
    - Both return `Result<Database, DbOpenError>`; all other database methods return `Result<T, Box<dyn Error>>`
@@ -59,7 +61,8 @@ shell --> workspace::view --> workspace --> store   --> domain
 4. **Workspace** (`src/workspace/mod.rs`, no egui)
    - `Workspace` is one open database: it owns the `Database` (plain, no mutex; the app is single-threaded and `Database` pools its connections), the shared `Arc<TypstWorld>` and the in-memory cache of clients, bills, item templates and settings
    - The cache is the single source of truth for what the window shows (see Data Flow Pattern)
-   - Read accessors (`clients()`, `bills()`, `client(id)`, ...) and operations returning `Result<_, String>` with a user-readable message: add/update/delete for each entity, `set_bill_status`, `save_settings`, `generate_pdf`, `pdf_export` (bytes and suggested filename; no dialog)
+   - Read accessors (`clients()`, `bills()`, `client(id)`, ...) and operations returning `Result<_, String>` with a user-readable message: add/update/delete for each entity, `set_bill_status`, `send_bill`, `save_settings`, `generate_pdf`, `pdf_export` (bytes and suggested filename; no dialog)
+   - Enforces the bill lifecycle (spec `bill-lifecycle`), so it holds even if the view is wrong: `update_bill`, `delete_bill` and `generate_pdf` refuse locked bills; `set_bill_status` follows `can_change_to` and refuses Sent (use `send_bill`, which renders the final PDF and marks the bill Sent in one write); `delete_client` refuses clients that still have bills
    - Tests run against a real temporary database (`Database::create_new`) and force write failures by dropping a table through a second connection
 
 5. **View** (`src/workspace/view/`)
@@ -90,7 +93,7 @@ pub fn delete_bill(&mut self, id: u64) -> Result<(), String> {
 }
 ```
 
-Cache exactly what the database stores (e.g. `save_bill` drops items without a template, so the workspace caches the bill without them). Store writes that need several statements run in one transaction (`save_bill`, `delete_bill`), so a failure leaves nothing half-written.
+Cache exactly what the database stores (e.g. `add_bill` drops blank items and caches the id and reference the store assigned). Store writes that need several statements run in one transaction (`insert_bill`, `update_bill`, `delete_bill`), so a failure leaves nothing half-written.
 
 ### Core Data Models
 
@@ -99,10 +102,11 @@ Cache exactly what the database stores (e.g. `save_bill` drops items without a t
 - Database models (`src/store/models.rs`): `ClientDb`, `BillDb`, `BillItemDb`, `ItemTemplateDb` - Diesel representations
 - Conversion happens in the `src/store/` entity files (`clients.rs`, `bills.rs`, `templates.rs`)
 
-**Bill lifecycle:**
-1. Draft → Sent → Paid/Overdue (tracked via `BillStatus` enum)
-2. PDF generation is separate from bill creation
-3. PDFs stored as `Vec<u8>` in database, cached in `Bill.pdf_data`
+**Bill lifecycle** (spec `bill-lifecycle`):
+1. Draft → Sent (via `send_bill`: generates the final PDF) → any of Sent/Paid/Overdue → Cancelled (final). Nothing goes back to Draft
+2. Only Draft bills can be edited, deleted or have their PDF (re)generated. Sent, Paid, Overdue and Cancelled bills are locked; their stored PDF is the document. Duplicate creates a new Draft from any bill
+3. The reference is assigned automatically on the first save and is read-only
+4. PDFs stored as `Vec<u8>` in database, cached in `Bill.pdf_data`
 
 ### PDF Generation
 
@@ -133,7 +137,7 @@ Cache exactly what the database stores (e.g. `save_bill` drops items without a t
 - `item_templates` - Reusable line item templates
 - `settings` - Key-value store for app configuration (creditor address, default IBAN)
 
-**Important:** A bill item stores only the template reference, quantity and note. Item type, unit price and unit are joined from `item_templates` when bills are read, so editing a template changes how existing bills read back (the stored PDF is not regenerated).
+**Important:** A bill item stores its own item type, unit price, unit, quantity and note (copied from the template when it is added). `item_template_id` is only an optional link (`ON DELETE SET NULL`), so editing or deleting a template never changes existing bills. `bills.client_id` is a foreign key, so a client with bills cannot be deleted.
 
 ### Special Features
 

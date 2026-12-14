@@ -21,6 +21,11 @@ mod schema;
 mod settings;
 mod templates;
 
+#[cfg(test)]
+mod migration_tests;
+#[cfg(test)]
+mod foreign_key_tests;
+
 pub use open::DbOpenError;
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");

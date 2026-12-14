@@ -13,7 +13,7 @@ pub struct ItemTemplate {
 impl ItemTemplate {
     pub fn to_bill_item(&self) -> BillItem {
         BillItem {
-            item_template_id: self.id,
+            item_template_id: Some(self.id),
             item_type: self.item_type.clone(),
             quantity: 1.0,
             unit_price: self.unit_price,

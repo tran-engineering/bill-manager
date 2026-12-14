@@ -1,4 +1,3 @@
-use chrono::Datelike;
 use eframe::egui;
 
 use crate::domain::{validate_iban, Bill, BillItem, BillStatus};
@@ -13,9 +12,6 @@ pub(super) fn show_tab(view: &mut WorkspaceView, ui: &mut egui::Ui) {
     if ui.button("➕ Create Bill").clicked() {
         let mut new_bill = Bill::default();
         new_bill.iban = view.ws.default_iban().to_string();
-        // Generate SCOR reference with next bill ID (temporary, will be updated on save)
-        let year = chrono::Local::now().year();
-        new_bill.reference = Bill::generate_scor_reference(view.ws.next_bill_id(), 0, year);
         view.bill_form = Some(Form::new(new_bill));
     }
 
@@ -23,6 +19,7 @@ pub(super) fn show_tab(view: &mut WorkspaceView, ui: &mut egui::Ui) {
 
     let mut to_delete: Option<u64> = None;
     let mut to_edit: Option<Bill> = None;
+    let mut to_duplicate: Option<Bill> = None;
     let mut to_generate_pdf: Option<u64> = None;
     let mut to_save_pdf: Option<u64> = None;
     let mut status_changes: Vec<(u64, BillStatus)> = Vec::new();
@@ -35,39 +32,52 @@ pub(super) fn show_tab(view: &mut WorkspaceView, ui: &mut egui::Ui) {
                 .map(|c| c.name.as_str())
                 .unwrap_or("Unknown Client");
 
+            let cancelled = bill.status == BillStatus::Cancelled;
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.strong(format!("Bill #{}", bill.id));
+                            let title = egui::RichText::new(format!("Bill #{}", bill.id)).strong();
+                            if cancelled {
+                                ui.label(title.strikethrough().weak());
+                            } else {
+                                ui.label(title);
+                            }
                             ui.label("-");
                             ui.label(client_name);
+                            if bill.is_locked() {
+                                ui.weak("🔒 Locked");
+                            }
                         });
+                        ui.label(format!("Reference: {}", bill.reference));
                         ui.label(format!("Date: {}", bill.date.format("%Y-%m-%d")));
                         ui.label(format!("Due: {}", bill.due_date.format("%Y-%m-%d")));
                         ui.label(format!("Total: CHF {:.2}", bill.total()));
 
-                        // Status dropdown
+                        // Status: only the allowed next statuses are offered.
                         ui.horizontal(|ui| {
                             ui.label("Status:");
-                            let mut current_status = bill.status;
-                            egui::ComboBox::from_id_salt(format!("status_{}", bill.id))
-                                .selected_text(format!("{}", current_status))
-                                .show_ui(ui, |ui| {
-                                    for status in [
-                                        BillStatus::Draft,
-                                        BillStatus::Sent,
-                                        BillStatus::Paid,
-                                        BillStatus::Overdue,
-                                    ] {
-                                        if ui
-                                            .selectable_value(&mut current_status, status, status.to_string())
-                                            .clicked()
-                                        {
-                                            status_changes.push((bill.id, status));
+                            let choices = bill.status.next_choices();
+                            if choices.is_empty() {
+                                ui.weak(bill.status.to_string());
+                            } else {
+                                egui::ComboBox::from_id_salt(format!("status_{}", bill.id))
+                                    .selected_text(bill.status.to_string())
+                                    .show_ui(ui, |ui| {
+                                        for status in choices {
+                                            let label = if status == BillStatus::Sent
+                                                && bill.status == BillStatus::Draft
+                                            {
+                                                "Sent (generates the final PDF)".to_string()
+                                            } else {
+                                                status.to_string()
+                                            };
+                                            if ui.selectable_label(false, label).clicked() {
+                                                status_changes.push((bill.id, status));
+                                            }
                                         }
-                                    }
-                                });
+                                    });
+                            }
                         });
 
                         // PDF creation date
@@ -76,12 +86,18 @@ pub(super) fn show_tab(view: &mut WorkspaceView, ui: &mut egui::Ui) {
                         }
                     });
 
+                    // Actions per status (design.md): locked bills can only be
+                    // duplicated and their stored PDF saved.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("🗑 Delete").clicked() {
+                        let draft = !bill.is_locked();
+                        if draft && ui.button("🗑 Delete").clicked() {
                             to_delete = Some(bill.id);
                         }
-                        if ui.button("✏ Edit").clicked() {
+                        if draft && ui.button("✏ Edit").clicked() {
                             to_edit = Some(bill.clone());
+                        }
+                        if ui.button("📋 Duplicate").clicked() {
+                            to_duplicate = Some(bill.duplicate(chrono::Local::now()));
                         }
 
                         if bill.pdf_data.is_some() {
@@ -91,15 +107,12 @@ pub(super) fn show_tab(view: &mut WorkspaceView, ui: &mut egui::Ui) {
                             if ui.add(save_button).clicked() {
                                 to_save_pdf = Some(bill.id);
                             }
-
-                            // Regenerate PDF button (red)
-                            let regen_button = egui::Button::new("🔄 Regenerate")
-                                .fill(egui::Color32::from_rgb(180, 60, 60));
-                            if ui.add(regen_button).clicked() {
+                        }
+                        if draft {
+                            let label = if bill.pdf_data.is_some() { "🔄 Regenerate" } else { "📄 Generate PDF" };
+                            if ui.button(label).clicked() {
                                 to_generate_pdf = Some(bill.id);
                             }
-                        } else if ui.button("📄 Generate PDF").clicked() {
-                            to_generate_pdf = Some(bill.id);
                         }
                     });
                 });
@@ -112,7 +125,7 @@ pub(super) fn show_tab(view: &mut WorkspaceView, ui: &mut egui::Ui) {
         let result = view.ws.delete_bill(id);
         view.report(result);
     }
-    if let Some(bill) = to_edit {
+    if let Some(bill) = to_edit.or(to_duplicate) {
         view.bill_form = Some(Form::new(bill));
     }
     if let Some(id) = to_generate_pdf {
@@ -130,8 +143,21 @@ pub(super) fn show_tab(view: &mut WorkspaceView, ui: &mut egui::Ui) {
         save_pdf(view, id);
     }
     for (id, status) in status_changes {
-        let result = view.ws.set_bill_status(id, status);
-        view.report(result);
+        let draft = view.ws.bill(id).is_some_and(|b| !b.is_locked());
+        if status == BillStatus::Sent && draft {
+            match view.ws.send_bill(id) {
+                Ok(()) => success(
+                    view.notifier.as_ref(),
+                    &mut view.toasts,
+                    "Bill sent",
+                    &format!("Bill #{id}: final PDF generated"),
+                ),
+                Err(e) => view.toasts.push_error(e),
+            }
+        } else {
+            let result = view.ws.set_bill_status(id, status);
+            view.report(result);
+        }
     }
 }
 
@@ -235,13 +261,13 @@ pub(super) fn show_form(view: &mut WorkspaceView, ctx: &egui::Context) {
                     }
                 });
 
+                // The reference is assigned by the workspace on the first save.
                 ui.horizontal(|ui| {
                     ui.label("Reference:");
-                    ui.text_edit_singleline(&mut bill.reference);
-                    if ui.button("🔄 Generate").clicked() {
-                        let year = chrono::Local::now().year();
-                        let bill_id = if bill.id == 0 { ws.next_bill_id() } else { bill.id };
-                        bill.reference = Bill::generate_scor_reference(bill_id, bill.client_id, year);
+                    if bill.reference.is_empty() {
+                        ui.weak("assigned when saved");
+                    } else {
+                        ui.label(&bill.reference);
                     }
                 });
 
@@ -260,18 +286,6 @@ pub(super) fn show_form(view: &mut WorkspaceView, ctx: &egui::Context) {
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label("Status:");
-                    egui::ComboBox::from_id_salt("status_select")
-                        .selected_text(format!("{}", bill.status))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut bill.status, BillStatus::Draft, "Draft");
-                            ui.selectable_value(&mut bill.status, BillStatus::Sent, "Sent");
-                            ui.selectable_value(&mut bill.status, BillStatus::Paid, "Paid");
-                            ui.selectable_value(&mut bill.status, BillStatus::Overdue, "Overdue");
-                        });
-                });
-
-                ui.horizontal(|ui| {
                     ui.label("Notes:");
                     ui.text_edit_multiline(&mut bill.notes);
                 });
@@ -286,7 +300,7 @@ pub(super) fn show_form(view: &mut WorkspaceView, ctx: &egui::Context) {
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.label("Template:");
-                            let current_label = if item.item_template_id == 0 {
+                            let current_label = if item.item_type.is_empty() {
                                 "— select —".to_string()
                             } else {
                                 item.item_type.clone()
@@ -295,8 +309,8 @@ pub(super) fn show_form(view: &mut WorkspaceView, ctx: &egui::Context) {
                                 .selected_text(current_label)
                                 .show_ui(ui, |ui| {
                                     for template in ws.item_templates() {
-                                        if ui.selectable_label(item.item_template_id == template.id, &template.item_type).clicked() {
-                                            item.item_template_id = template.id;
+                                        if ui.selectable_label(item.item_template_id == Some(template.id), &template.item_type).clicked() {
+                                            item.item_template_id = Some(template.id);
                                             item.item_type = template.item_type.clone();
                                             item.unit_price = template.unit_price;
                                             item.unit = template.unit.clone();

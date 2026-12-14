@@ -47,13 +47,6 @@ fn default_creditor_address() -> Address {
 
 const DEFAULT_IBAN: &str = "CH93 0076 2011 6238 5295 7";
 
-/// The bill as the database stores it: items without a template are not saved.
-fn as_stored(mut bill: Bill, id: u64) -> Bill {
-    bill.id = id;
-    bill.items.retain(|item| item.item_template_id != 0);
-    bill
-}
-
 pub struct Workspace {
     db: Database,
     /// Typst compiler, built once (font scan) and shared across databases.
@@ -61,7 +54,6 @@ pub struct Workspace {
     clients: Vec<Client>,
     bills: Vec<Bill>,
     item_templates: Vec<ItemTemplate>,
-    next_bill_id: u64,
     creditor_address: Address,
     default_iban: String,
 }
@@ -79,9 +71,6 @@ impl Workspace {
         let item_templates = db
             .get_all_item_templates()
             .map_err(|e| format!("Could not load item templates: {e}"))?;
-        let next_bill_id = db
-            .get_next_bill_id()
-            .map_err(|e| format!("Could not load bills: {e}"))?;
         let creditor_address = db
             .get_creditor_address()
             .map_err(|e| format!("Could not load settings: {e}"))?
@@ -97,7 +86,6 @@ impl Workspace {
             clients,
             bills,
             item_templates,
-            next_bill_id,
             creditor_address,
             default_iban,
         })
@@ -109,6 +97,10 @@ impl Workspace {
 
     pub fn client(&self, id: u64) -> Option<&Client> {
         self.clients.iter().find(|c| c.id == id)
+    }
+
+    pub fn bill(&self, id: u64) -> Option<&Bill> {
+        self.bills.iter().find(|b| b.id == id)
     }
 
     pub fn bills(&self) -> &[Bill] {
@@ -127,9 +119,22 @@ impl Workspace {
         &self.default_iban
     }
 
-    /// Id the next new bill will most likely get (used for reference previews).
-    pub fn next_bill_id(&self) -> u64 {
-        self.next_bill_id
+    /// The cached bill if it exists and is still a Draft; locked bills cannot
+    /// be edited, regenerated or deleted (spec `bill-lifecycle`).
+    fn draft(&self, id: u64) -> Result<&Bill, String> {
+        let bill = self.bill(id).ok_or_else(|| format!("Bill #{id} not found"))?;
+        if bill.is_locked() {
+            return Err(format!("Bill #{id} is locked ({}) and cannot be changed", bill.status));
+        }
+        Ok(bill)
+    }
+
+    /// Renders the invoice PDF of a cached bill.
+    fn render_pdf(&self, bill: &Bill) -> Result<Vec<u8>, String> {
+        let client = self
+            .client(bill.client_id)
+            .ok_or_else(|| format!("Client of bill #{} not found", bill.id))?;
+        crate::invoice::generate_bill_pdf(&self.typst, bill, client, &self.creditor_address)
     }
 
     pub fn add_client(&mut self, mut client: Client) -> Result<u64, String> {
@@ -152,7 +157,15 @@ impl Workspace {
         Ok(())
     }
 
+    /// Deletes a client without bills. Bills keep their client, so a client
+    /// with bills is refused before the database is touched.
     pub fn delete_client(&mut self, id: u64) -> Result<(), String> {
+        let bill_count = self.bills.iter().filter(|b| b.client_id == id).count();
+        if bill_count > 0 {
+            let name = self.client(id).map_or("This client", |c| c.name.as_str());
+            let noun = if bill_count == 1 { "bill" } else { "bills" };
+            return Err(format!("{name} still has {bill_count} {noun}"));
+        }
         self.db
             .delete_client(id)
             .map_err(|e| format!("Could not delete client: {e}"))?;
@@ -160,28 +173,45 @@ impl Workspace {
         Ok(())
     }
 
+    /// Stores a new bill as Draft (without PDF) and caches it with its id and
+    /// automatically assigned reference.
     pub fn add_bill(&mut self, bill: Bill) -> Result<u64, String> {
-        let id = self
+        // Blank items are neither stored nor cached.
+        let mut bill = bill.without_blank_items();
+        bill.status = BillStatus::Draft;
+        bill.pdf_data = None;
+        bill.pdf_created_at = None;
+        let (id, reference) = self
             .db
-            .save_bill(&bill)
+            .insert_bill(&bill)
             .map_err(|e| format!("Could not save bill: {e}"))?;
-        self.bills.push(as_stored(bill, id));
-        self.next_bill_id = self.next_bill_id.max(id + 1);
+        bill.id = id;
+        bill.reference = reference;
+        self.bills.push(bill);
         Ok(id)
     }
 
+    /// Saves changes to a Draft bill. Status, PDF and reference stay as stored.
     pub fn update_bill(&mut self, bill: Bill) -> Result<(), String> {
+        let current = self.draft(bill.id)?;
+        let mut bill = bill.without_blank_items();
+        bill.status = current.status;
+        bill.pdf_data = current.pdf_data.clone();
+        bill.pdf_created_at = current.pdf_created_at;
         self.db
-            .save_bill(&bill)
+            .update_bill(&bill)
             .map_err(|e| format!("Could not save bill: {e}"))?;
-        let id = bill.id;
-        if let Some(cached) = self.bills.iter_mut().find(|b| b.id == id) {
-            *cached = as_stored(bill, id);
+        if let Some(cached) = self.bills.iter_mut().find(|b| b.id == bill.id) {
+            // The reference is never changed by an update.
+            bill.reference = std::mem::take(&mut cached.reference);
+            *cached = bill;
         }
         Ok(())
     }
 
+    /// Deletes a Draft bill; locked bills are cancelled instead.
     pub fn delete_bill(&mut self, id: u64) -> Result<(), String> {
+        self.draft(id)?;
         self.db
             .delete_bill(id)
             .map_err(|e| format!("Could not delete bill: {e}"))?;
@@ -189,16 +219,18 @@ impl Workspace {
         Ok(())
     }
 
+    /// Changes the status of a locked bill (Sent, Paid, Overdue, Cancelled) as
+    /// allowed by `BillStatus::can_change_to`. Sending a draft is `send_bill`.
     pub fn set_bill_status(&mut self, id: u64, status: BillStatus) -> Result<(), String> {
-        let mut bill = self
-            .bills
-            .iter()
-            .find(|b| b.id == id)
-            .cloned()
-            .ok_or_else(|| format!("Bill #{id} not found"))?;
-        bill.status = status;
+        let current = self.bill(id).ok_or_else(|| format!("Bill #{id} not found"))?.status;
+        if status == BillStatus::Sent && current == BillStatus::Draft {
+            return Err(format!("Bill #{id} must be sent with its PDF (send_bill)"));
+        }
+        if !current.can_change_to(status) {
+            return Err(format!("Bill #{id} cannot change from {current} to {status}"));
+        }
         self.db
-            .save_bill(&bill)
+            .set_bill_status(id, status)
             .map_err(|e| format!("Could not change status of bill #{id}: {e}"))?;
         if let Some(cached) = self.bills.iter_mut().find(|b| b.id == id) {
             cached.status = status;
@@ -231,6 +263,13 @@ impl Workspace {
             .delete_item_template(id)
             .map_err(|e| format!("Could not delete item template: {e}"))?;
         self.item_templates.retain(|t| t.id != id);
+        // The database cleared the links (ON DELETE SET NULL); the items keep
+        // their copied values.
+        for item in self.bills.iter_mut().flat_map(|b| b.items.iter_mut()) {
+            if item.item_template_id == Some(id) {
+                item.item_template_id = None;
+            }
+        }
         Ok(())
     }
 
@@ -248,19 +287,9 @@ impl Workspace {
         Ok(())
     }
 
-    /// Renders the bill's invoice PDF, stores it with the bill and caches it.
+    /// Renders a Draft bill's invoice PDF, stores it with the bill and caches it.
     pub fn generate_pdf(&mut self, bill_id: u64) -> Result<(), String> {
-        let bill = self
-            .bills
-            .iter()
-            .find(|b| b.id == bill_id)
-            .ok_or_else(|| format!("Bill #{bill_id} not found"))?;
-        let client = self
-            .client(bill.client_id)
-            .ok_or_else(|| format!("Client of bill #{bill_id} not found"))?;
-
-        let pdf_data =
-            crate::invoice::generate_bill_pdf(&self.typst, bill, client, &self.creditor_address)?;
+        let pdf_data = self.render_pdf(self.draft(bill_id)?)?;
         let now = Local::now();
         self.db
             .save_bill_pdf(bill_id, &pdf_data, &now)
@@ -269,6 +298,26 @@ impl Workspace {
         if let Some(cached) = self.bills.iter_mut().find(|b| b.id == bill_id) {
             cached.pdf_data = Some(pdf_data);
             cached.pdf_created_at = Some(now);
+        }
+        Ok(())
+    }
+
+    /// Issues a Draft bill: renders its final PDF from the current data, then
+    /// stores the PDF and sets it to Sent in one write. On any failure the bill
+    /// stays Draft with its previous PDF.
+    pub fn send_bill(&mut self, bill_id: u64) -> Result<(), String> {
+        let pdf_data = self
+            .render_pdf(self.draft(bill_id)?)
+            .map_err(|e| format!("Could not send bill #{bill_id}: {e}"))?;
+        let now = Local::now();
+        self.db
+            .mark_sent(bill_id, &pdf_data, &now)
+            .map_err(|e| format!("Could not send bill #{bill_id}: {e}"))?;
+
+        if let Some(cached) = self.bills.iter_mut().find(|b| b.id == bill_id) {
+            cached.pdf_data = Some(pdf_data);
+            cached.pdf_created_at = Some(now);
+            cached.status = BillStatus::Sent;
         }
         Ok(())
     }
@@ -327,7 +376,6 @@ mod tests {
         assert!(ws.clients().is_empty());
         assert!(ws.bills().is_empty());
         assert!(ws.item_templates().is_empty());
-        assert_eq!(ws.next_bill_id(), 1);
         assert_eq!(ws.creditor_address().name, "Your Company Name");
         assert_eq!(ws.default_iban(), DEFAULT_IBAN);
     }
@@ -341,6 +389,12 @@ mod tests {
 
     fn client(name: &str) -> Client {
         Client { name: name.to_string(), ..Client::default() }
+    }
+
+    /// An empty bill for a newly added client (foreign keys require one).
+    fn bill_of(ws: &mut Workspace) -> Bill {
+        let client_id = ws.add_client(client("Muster AG")).unwrap();
+        Bill { client_id, ..Bill::default() }
     }
 
     fn template(item_type: &str, price: f64) -> ItemTemplate {
@@ -380,21 +434,16 @@ mod tests {
         let mut bill = Bill { client_id, ..Bill::default() };
         bill.items.push(tpl.to_bill_item());
         let id = ws.add_bill(bill).unwrap();
-        assert_eq!(ws.next_bill_id(), id + 1);
         let cached = ws.bills()[0].clone();
         assert_eq!(cached.id, id);
         assert_eq!(cached.items.len(), 1);
-        assert_eq!(cached.items[0].item_template_id, tpl_id);
+        assert_eq!(cached.items[0].item_template_id, Some(tpl_id));
         assert_eq!(reloaded(&path).bills()[0].items.len(), 1);
 
         let mut changed = cached.clone();
         changed.notes = "Danke".to_string();
         ws.update_bill(changed).unwrap();
         assert_eq!(ws.bills()[0].notes, "Danke");
-
-        ws.set_bill_status(id, BillStatus::Sent).unwrap();
-        assert_eq!(ws.bills()[0].status, BillStatus::Sent);
-        assert_eq!(reloaded(&path).bills()[0].status, BillStatus::Sent);
 
         ws.delete_bill(id).unwrap();
         assert!(ws.bills().is_empty());
@@ -432,14 +481,174 @@ mod tests {
         assert_eq!(ws.clients().len(), 1);
     }
 
+    /// Sends a stored bill without rendering a PDF (needs no Typst package).
+    fn mark_sent(ws: &mut Workspace, id: u64) {
+        let now = Local::now();
+        ws.db.mark_sent(id, b"%PDF-test", &now).unwrap();
+        let cached = ws.bills.iter_mut().find(|b| b.id == id).unwrap();
+        cached.status = BillStatus::Sent;
+        cached.pdf_data = Some(b"%PDF-test".to_vec());
+        cached.pdf_created_at = Some(now);
+    }
+
+    /// A stored Sent bill and its id.
+    fn sent_bill(ws: &mut Workspace) -> u64 {
+        let bill = bill_of(ws);
+        let id = ws.add_bill(bill).unwrap();
+        mark_sent(ws, id);
+        id
+    }
+
     #[test]
     fn failed_status_change_keeps_cache() {
         let (mut ws, path) = new_workspace();
-        let id = ws.add_bill(Bill::default()).unwrap();
+        let id = sent_bill(&mut ws);
         drop_table(&path, "bills");
 
-        assert!(ws.set_bill_status(id, BillStatus::Sent).is_err());
+        assert!(ws.set_bill_status(id, BillStatus::Paid).is_err());
+        assert_eq!(ws.bills()[0].status, BillStatus::Sent);
+    }
+
+    #[test]
+    fn new_bills_are_stored_as_draft_with_their_own_reference() {
+        let (mut ws, path) = new_workspace();
+        let mut bill = bill_of(&mut ws);
+        bill.status = BillStatus::Paid;
+        bill.reference = "typed by hand".to_string();
+        bill.pdf_data = Some(b"stale".to_vec());
+        let first = ws.add_bill(bill.clone()).unwrap();
+        let second = ws.add_bill(bill).unwrap();
+
+        let stored = reloaded(&path);
+        for (cached, stored) in ws.bills().iter().zip(stored.bills()) {
+            assert_eq!(cached.status, BillStatus::Draft);
+            assert!(cached.pdf_data.is_none());
+            assert_eq!(cached.reference, stored.reference);
+            assert_eq!(stored.status, BillStatus::Draft);
+        }
+        let reference = |id| ws.bills().iter().find(|b| b.id == id).unwrap().reference.clone();
+        assert_ne!(reference(first), reference(second));
+        assert!(reference(first).starts_with("RF"), "{}", reference(first));
+    }
+
+    #[test]
+    fn locked_bills_cannot_be_edited_regenerated_or_deleted() {
+        let (mut ws, path) = new_workspace();
+        let id = sent_bill(&mut ws);
+
+        let mut changed = ws.bills()[0].clone();
+        changed.notes = "changed".to_string();
+        let err = ws.update_bill(changed).unwrap_err();
+        assert!(err.contains("locked"), "{err}");
+        assert!(ws.generate_pdf(id).unwrap_err().contains("locked"));
+        assert!(ws.send_bill(id).unwrap_err().contains("locked"));
+        assert!(ws.delete_bill(id).unwrap_err().contains("locked"));
+
+        assert_eq!(ws.bills()[0].notes, "");
+        let stored = reloaded(&path);
+        assert_eq!(stored.bills().len(), 1);
+        assert_eq!(stored.bills()[0].notes, "");
+        // Saving the stored PDF stays possible.
+        assert_eq!(ws.pdf_export(id).unwrap().0, b"%PDF-test");
+    }
+
+    #[test]
+    fn update_bill_keeps_status_pdf_and_reference() {
+        let (mut ws, path) = new_workspace();
+        let bill = bill_of(&mut ws);
+        let id = ws.add_bill(bill).unwrap();
+        let reference = ws.bills()[0].reference.clone();
+
+        let mut changed = ws.bills()[0].clone();
+        changed.status = BillStatus::Paid;
+        changed.reference = "RF00".to_string();
+        ws.update_bill(changed).unwrap();
+
+        for bill in [&ws.bills()[0], &reloaded(&path).bills()[0]] {
+            assert_eq!(bill.id, id);
+            assert_eq!(bill.status, BillStatus::Draft);
+            assert_eq!(bill.reference, reference);
+        }
+    }
+
+    #[test]
+    fn status_changes_follow_the_lifecycle() {
+        let (mut ws, path) = new_workspace();
+        let bill = bill_of(&mut ws);
+        let draft = ws.add_bill(bill).unwrap();
+        // A draft is only sent (with its PDF) through send_bill.
+        assert!(ws.set_bill_status(draft, BillStatus::Sent).is_err());
+        assert!(ws.set_bill_status(draft, BillStatus::Paid).is_err());
         assert_eq!(ws.bills()[0].status, BillStatus::Draft);
+
+        let id = sent_bill(&mut ws);
+        for status in [BillStatus::Paid, BillStatus::Overdue, BillStatus::Cancelled] {
+            ws.set_bill_status(id, status).unwrap();
+            assert_eq!(ws.bill(id).unwrap().status, status);
+            assert_eq!(reloaded(&path).bill(id).unwrap().status, status);
+        }
+        for status in [BillStatus::Draft, BillStatus::Sent, BillStatus::Paid] {
+            assert!(ws.set_bill_status(id, status).is_err(), "Cancelled -> {status}");
+        }
+        assert_eq!(reloaded(&path).bill(id).unwrap().status, BillStatus::Cancelled);
+        assert!(ws.bill(id).unwrap().pdf_data.is_some(), "a cancelled bill keeps its PDF");
+    }
+
+    #[test]
+    fn failed_send_keeps_the_bill_draft() {
+        // No Typst package and no logo: rendering fails.
+        let dir = temp_dir();
+        let db = Database::create_new(&dir.join("bills.db")).unwrap();
+        let typst = Arc::new(TypstWorld::with_options(&dir, &dir, false));
+        let mut ws = Workspace::load(db, typst).unwrap();
+        let bill = bill_of(&mut ws);
+        let id = ws.add_bill(bill).unwrap();
+
+        let err = ws.send_bill(id).unwrap_err();
+        assert!(err.starts_with(&format!("Could not send bill #{id}")), "{err}");
+        assert_eq!(ws.bills()[0].status, BillStatus::Draft);
+        assert!(ws.bills()[0].pdf_data.is_none());
+        assert_eq!(reloaded(&dir.join("bills.db")).bills()[0].status, BillStatus::Draft);
+    }
+
+    #[test]
+    fn client_with_bills_cannot_be_deleted() {
+        let (mut ws, path) = new_workspace();
+        let bill = bill_of(&mut ws);
+        let client_id = bill.client_id;
+        ws.add_bill(bill.clone()).unwrap();
+        ws.add_bill(bill).unwrap();
+
+        assert_eq!(ws.delete_client(client_id).unwrap_err(), "Muster AG still has 2 bills");
+        assert_eq!(ws.clients().len(), 1);
+        assert_eq!(reloaded(&path).clients().len(), 1);
+    }
+
+    #[test]
+    fn template_changes_do_not_reach_bills() {
+        let (mut ws, path) = new_workspace();
+        let tpl_id = ws.add_item_template(template("Beratung", 150.0)).unwrap();
+        let mut bill = bill_of(&mut ws);
+        bill.items = vec![ws.item_templates()[0].to_bill_item()];
+        ws.add_bill(bill).unwrap();
+
+        let mut changed = ws.item_templates()[0].clone();
+        changed.item_type = "Support".to_string();
+        changed.unit_price = 200.0;
+        ws.update_item_template(changed).unwrap();
+        for bill in [&ws.bills()[0], &reloaded(&path).bills()[0]] {
+            assert_eq!(bill.items[0].item_type, "Beratung");
+            assert_eq!(bill.items[0].unit_price, 150.0);
+            assert_eq!(bill.items[0].item_template_id, Some(tpl_id));
+        }
+
+        ws.delete_item_template(tpl_id).unwrap();
+        for bill in [&ws.bills()[0], &reloaded(&path).bills()[0]] {
+            assert_eq!(bill.items[0].item_type, "Beratung");
+            assert_eq!(bill.items[0].unit_price, 150.0);
+            assert_eq!(bill.items[0].unit, "h");
+            assert_eq!(bill.items[0].item_template_id, None);
+        }
     }
 
     /// One text column of a bill row, read directly (works with `bill_items` dropped).
@@ -460,7 +669,8 @@ mod tests {
     #[test]
     fn failed_bill_write_leaves_no_half_written_row() {
         let (mut ws, path) = new_workspace();
-        let id = ws.add_bill(Bill { notes: "old".to_string(), ..Bill::default() }).unwrap();
+        let bill = Bill { notes: "old".to_string(), ..bill_of(&mut ws) };
+        let id = ws.add_bill(bill).unwrap();
         // The bill row can still be written; replacing its items then fails.
         drop_table(&path, "bill_items");
 
@@ -469,10 +679,6 @@ mod tests {
         assert!(ws.update_bill(changed).is_err());
         assert_eq!(ws.bills()[0].notes, "old");
         assert_eq!(bill_column(&path, id, "notes"), "old");
-
-        assert!(ws.set_bill_status(id, BillStatus::Paid).is_err());
-        assert_eq!(ws.bills()[0].status, BillStatus::Draft);
-        assert_eq!(bill_column(&path, id, "status"), "Draft");
     }
 
     #[test]
@@ -490,7 +696,8 @@ mod tests {
     #[test]
     fn pdf_export_without_pdf_fails() {
         let (mut ws, _) = new_workspace();
-        let id = ws.add_bill(Bill::default()).unwrap();
+        let bill = bill_of(&mut ws);
+        let id = ws.add_bill(bill).unwrap();
         let err = ws.pdf_export(id).unwrap_err();
         assert!(err.contains("No PDF generated yet"), "{err}");
     }
@@ -506,12 +713,7 @@ mod tests {
         muster.billing_address = muster.address.clone();
         let client_id = ws.add_client(muster).unwrap();
         ws.add_item_template(template("Beratung", 150.0)).unwrap();
-        let mut bill = Bill {
-            client_id,
-            reference: Bill::generate_scor_reference(1, client_id, 2026),
-            iban: DEFAULT_IBAN.to_string(),
-            ..Bill::default()
-        };
+        let mut bill = Bill { client_id, iban: DEFAULT_IBAN.to_string(), ..Bill::default() };
         bill.items = vec![ws.item_templates()[0].to_bill_item()];
         let id = ws.add_bill(bill).unwrap();
 
@@ -522,6 +724,28 @@ mod tests {
         assert!(name.starts_with("invoice_Muster_AG_Zürich_RF"), "{name}");
         assert!(name.ends_with(".pdf"));
         assert_eq!(reloaded(&path).bills()[0].pdf_data.as_deref(), Some(pdf.as_slice()));
+
+        // Sending renders the final PDF and locks the bill.
+        ws.send_bill(id).unwrap();
+        let sent = reloaded(&path);
+        assert_eq!(ws.bills()[0].status, BillStatus::Sent);
+        assert_eq!(sent.bills()[0].status, BillStatus::Sent);
+        assert_eq!(sent.bills()[0].pdf_data, ws.bills()[0].pdf_data);
+    }
+
+    /// Needs `@preview/payqr-swiss` in the local Typst package cache.
+    #[test]
+    #[ignore = "requires @preview/payqr-swiss in the Typst package cache"]
+    fn send_failing_to_store_keeps_the_bill_draft() {
+        let (mut ws, path) = new_workspace();
+        let bill = Bill { iban: DEFAULT_IBAN.to_string(), ..bill_of(&mut ws) };
+        let id = ws.add_bill(bill).unwrap();
+        drop_table(&path, "bills");
+
+        let err = ws.send_bill(id).unwrap_err();
+        assert!(err.starts_with(&format!("Could not send bill #{id}")), "{err}");
+        assert_eq!(ws.bills()[0].status, BillStatus::Draft);
+        assert!(ws.bills()[0].pdf_data.is_none());
     }
 
     #[test]
